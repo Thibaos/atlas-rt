@@ -4,6 +4,8 @@ use crate::render::pipeline::PROJ_FAR;
 use crate::world::World;
 use crate::world::grid::in_lattice;
 
+const AXES: [IVec3; 3] = [IVec3::X, IVec3::Y, IVec3::Z];
+
 #[derive(Clone, Copy, Debug)]
 pub struct Ray {
     pub origin: Vec3,
@@ -20,7 +22,6 @@ pub struct VoxelHit {
 }
 
 impl Ray {
-    #[must_use]
     pub fn new(origin: Vec3, direction: Vec3) -> Self {
         Self {
             origin,
@@ -29,25 +30,17 @@ impl Ray {
         }
     }
 
-    #[must_use]
     pub const fn with_max_distance(self, t_max: f32) -> Self {
         Self { t_max, ..self }
     }
 }
 
 impl World {
-    #[must_use]
     pub fn raycast(&self, ray: Ray) -> Option<VoxelHit> {
         raycast(self, ray)
     }
 }
 
-/// Builds the ray through the center of the frame.
-///
-/// The matrices are the ones the renderer hands the GPU. The embedded path's
-/// view carries `render::camera::mirror_right`, since the renderer's world is
-/// left-handed and the ray generator maps view +x to screen right.
-#[must_use]
 pub fn screen_center_ray(proj_inverse: Mat4, view_inverse: Mat4) -> Ray {
     let origin = view_inverse.transform_point3(Vec3::ZERO);
     let eye = proj_inverse
@@ -63,78 +56,13 @@ pub fn screen_center_ray(proj_inverse: Mat4, view_inverse: Mat4) -> Ray {
     }
 }
 
-/// The global voxel coordinate a point falls in.
-fn cell_of(point: Vec3) -> IVec3 {
-    Vec3::new(point.x.floor(), point.y.floor(), point.z.floor()).as_ivec3()
-}
-
-/// The normal of the face a ray entered the current cell through.
 fn crossed_normal(axis: usize, direction: Vec3) -> IVec3 {
-    let sign = |component: f32| if component > 0.0 { -1 } else { 1 };
+    let mut normal = [0i32; 3];
+    normal[axis] = 1 - 2 * i32::from(direction.to_array()[axis] > 0.0);
 
-    if axis == 0 {
-        IVec3::new(sign(direction.x), 0, 0)
-    } else if axis == 1 {
-        IVec3::new(0, sign(direction.y), 0)
-    } else {
-        IVec3::new(0, 0, sign(direction.z))
-    }
+    IVec3::from_array(normal)
 }
 
-/// The normal of the cell the ray starts in, which it entered through no face.
-fn starting_normal(direction: Vec3) -> IVec3 {
-    if direction.x != 0.0 {
-        crossed_normal(0, direction)
-    } else if direction.y != 0.0 {
-        crossed_normal(1, direction)
-    } else {
-        crossed_normal(2, direction)
-    }
-}
-
-/// One axis's step, distance to its next boundary crossing, and the spacing
-/// between crossings.
-fn axis_state(origin: f32, direction: f32, cell: i32) -> (i32, f32, f32) {
-    if direction == 0.0 {
-        return (1, f32::INFINITY, f32::INFINITY);
-    }
-
-    if direction > 0.0 {
-        let boundary = (cell.strict_add(1)) as f32;
-
-        (1, (boundary - origin) / direction, 1.0 / direction)
-    } else {
-        let boundary = cell as f32;
-
-        (-1, (boundary - origin) / direction, -1.0 / direction)
-    }
-}
-
-/// Moves every axis's crossing forward to the current cell's entry distance.
-///
-/// An axis not crossed on the way in carries the crossing that happened before
-/// the current cell, which is behind the ray. Left alone it would send the walk
-/// back across a boundary it has already passed. A direction of zero gives an
-/// infinite crossing and an infinite spacing, so the loop exits at once.
-fn advance_past(t_next: (f32, f32, f32), t_delta: (f32, f32, f32), entry: f32) -> (f32, f32, f32) {
-    let advance = |t: f32, delta: f32| {
-        let mut crossing = t;
-
-        while crossing < entry {
-            crossing += delta;
-        }
-
-        crossing
-    };
-
-    (
-        advance(t_next.0, t_delta.0),
-        advance(t_next.1, t_delta.1),
-        advance(t_next.2, t_delta.2),
-    )
-}
-
-#[must_use]
 fn raycast(world: &World, ray: Ray) -> Option<VoxelHit> {
     let Ray {
         origin,
@@ -142,19 +70,36 @@ fn raycast(world: &World, ray: Ray) -> Option<VoxelHit> {
         t_max,
     } = ray;
 
-    let start = cell_of(origin);
+    let start = origin.floor().as_ivec3();
 
-    if !in_lattice(start) {
-        return None;
-    }
-
-    let (step_x, t_next_x, delta_x) = axis_state(origin.x, direction.x, start.x);
-    let (step_y, t_next_y, delta_y) = axis_state(origin.y, direction.y, start.y);
-    let (step_z, t_next_z, delta_z) = axis_state(origin.z, direction.z, start.z);
+    in_lattice(start).then_some(())?;
 
     let mut current = start;
-    let mut t_next = (t_next_x, t_next_y, t_next_z);
-    let t_delta = (delta_x, delta_y, delta_z);
+    let origin_components = origin.to_array();
+    let direction_components = direction.to_array();
+    let start_axis = direction_components
+        .iter()
+        .position(|component| *component != 0.0)
+        .unwrap_or(2);
+    let start_components = start.to_array();
+    let mut steps = [1i32; 3];
+    let mut next = [f32::INFINITY; 3];
+    let mut delta = [f32::INFINITY; 3];
+
+    for axis in 0..3 {
+        let component = direction_components[axis];
+
+        if component == 0.0 {
+            continue;
+        }
+
+        let positive = component > 0.0;
+        steps[axis] = 2 * i32::from(positive) - 1;
+        let boundary = (start_components[axis] + i32::from(positive)) as f32;
+        next[axis] = (boundary - origin_components[axis]) / component;
+        delta[axis] = steps[axis] as f32 / component;
+    }
+
     let mut entered: Option<usize> = None;
     let mut entry_t = 0.0;
 
@@ -162,10 +107,7 @@ fn raycast(world: &World, ray: Ray) -> Option<VoxelHit> {
         let material = world.get_voxel(&current);
 
         if let Some(material) = material {
-            let normal = entered.map_or_else(
-                || starting_normal(direction),
-                |axis| crossed_normal(axis, direction),
-            );
+            let normal = crossed_normal(entered.unwrap_or(start_axis), direction);
 
             return Some(VoxelHit {
                 voxel: current,
@@ -175,41 +117,29 @@ fn raycast(world: &World, ray: Ray) -> Option<VoxelHit> {
             });
         }
 
-        let (x, y, z) = advance_past(t_next, t_delta, entry_t);
-        let (axis, step, delta, crossing) = if x <= y && x <= z {
-            (0, step_x, t_delta.0, x)
-        } else if y <= z {
-            (1, step_y, t_delta.1, y)
-        } else {
-            (2, step_z, t_delta.2, z)
-        };
-
-        if crossing >= t_max {
-            return None;
+        for axis in 0..3 {
+            while next[axis] < entry_t {
+                next[axis] += delta[axis];
+            }
         }
 
-        let stepped = if axis == 0 {
-            IVec3::new(current.x.wrapping_add(step), current.y, current.z)
-        } else if axis == 1 {
-            IVec3::new(current.x, current.y.wrapping_add(step), current.z)
-        } else {
-            IVec3::new(current.x, current.y, current.z.wrapping_add(step))
-        };
+        let mut axis = 0;
 
-        if !in_lattice(stepped) {
-            return None;
+        for index in 1..3 {
+            if next[index] < next[axis] {
+                axis = index;
+            }
         }
 
-        let advanced = crossing + delta;
+        let crossing = next[axis];
 
-        t_next = if axis == 0 {
-            (advanced, y, z)
-        } else if axis == 1 {
-            (x, advanced, z)
-        } else {
-            (x, y, advanced)
-        };
+        (crossing < t_max).then_some(())?;
 
+        let stepped = current + AXES[axis] * steps[axis];
+
+        in_lattice(stepped).then_some(())?;
+
+        next[axis] = crossing + delta[axis];
         current = stepped;
         entered = Some(axis);
         entry_t = crossing;
@@ -238,8 +168,6 @@ mod tests {
         (actual - expected).abs() < TOLERANCE
     }
 
-    /// The point a hit reports lies on the face its normal names, inside the
-    /// voxel's other two axes.
     fn landed_on_the_named_face(hit: &VoxelHit, ray: &Ray) {
         let landed = ray.origin + ray.direction * hit.t;
         let inside = landed - hit.voxel.as_vec3();

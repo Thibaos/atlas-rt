@@ -1,51 +1,47 @@
-/// Whether published frames may reach the screen.
-///
-/// The caller records a version when it requests a world change, then admits
-/// only frames with a later version.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct DisplayGate {
-    suppressed: bool,
-    version: u64,
-    armed: bool,
+pub enum DisplayGate {
+    #[default]
+    Open,
+    Suppressed(u64),
+    Armed(u64),
 }
 
 impl DisplayGate {
     #[must_use]
     pub const fn new() -> Self {
-        Self {
-            suppressed: false,
-            version: 0,
-            armed: false,
-        }
+        Self::Open
     }
 
-    /// Stops admitting frames of `version` and every version below it.
     pub const fn suppress(&mut self, version: u64) {
-        self.suppressed = true;
-        self.version = version;
+        *self = match *self {
+            Self::Armed(_) => Self::Armed(version),
+            Self::Open | Self::Suppressed(_) => Self::Suppressed(version),
+        };
     }
 
-    /// Arms the gate to report the first frame it admits past `version`, so the
-    /// host can tell when the content it asked for has reached the screen.
     pub const fn arm(&mut self, version: u64) {
-        self.suppress(version);
-        self.armed = true;
+        *self = Self::Armed(version);
     }
 
     #[must_use]
     pub const fn admits(&self, version: u64) -> bool {
-        !self.suppressed || version > self.version
+        match *self {
+            Self::Open => true,
+            Self::Suppressed(held) | Self::Armed(held) => version > held,
+        }
     }
 
-    /// Returns true for the first admissible frame after arming the gate, then
-    /// disarms it. Later calls return false until the gate is armed again.
     #[must_use]
     pub const fn admitted(&mut self, version: u64) -> bool {
-        if !self.armed || !self.admits(version) {
+        let Self::Armed(held) = *self else {
+            return false;
+        };
+
+        if !self.admits(version) {
             return false;
         }
 
-        self.armed = false;
+        *self = Self::Suppressed(held);
 
         true
     }

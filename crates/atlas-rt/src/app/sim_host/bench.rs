@@ -1,37 +1,3 @@
-//! The tick tripwire sweep: p95 tick wall time, evaluation plus commit,
-//! crossing 4 ms at the 60 fps target with the fixed 30 Hz tick, over three
-//! occupancy points and four active-cell counts. Rule work is the break-out
-//! sub-metric; active-cell throughput is not the tripwire, because any cost
-//! in the tick can cross it.
-//!
-//! A tick drains the whole update queue, so its rule work is proportional to
-//! the scene and crosses 4 ms on the larger points here. The budget check
-//! therefore holds the rule work per drained cell, which scales with the scene
-//! where a fixed bound did not. The 4 ms threshold stays the whole-tick
-//! tripwire and is reported beside the rule work. The Micro-chunk column is the
-//! tick's actual work, which follows the scene.
-//!
-//! The commit window carries costs the per-cell budget does not: `edit_world`
-//! compiles every Micro-chunk the tick's moves touch, and it clones the
-//! renderer's tracked Micro-chunk set, which follows the loaded world. A point
-//! whose rule work stays inside the 4 ms tripwire and whose whole tick does not
-//! is `COMMIT`, whose crossing sits in the commit window. A point whose rule
-//! work crosses the tripwire at a per-cell cost inside the budget is `DRAIN`,
-//! the expected cost of draining a whole large scene. A point whose rule work
-//! crosses the per-cell budget is `OVERRUN`, which is the failure the check
-//! asserts, and `print_crossings` reports it apart from the tripwire's own
-//! crossings. ADR 0018 carries the measured figures and what they leave open.
-//!
-//! `generated_surface_tick_timings` measures the same check on the Falling
-//! granular surface a Generation writes.
-//!
-//! `sand_ball_tick_timings` and `raining_tick_timings` measure the two scenes
-//! that hurt. Each prints one row per window: the p95 queued, processed and
-//! touched-chunk counts, the p95 whole tick with its evaluation and commit, and
-//! a verdict that reads `ok` or names the whole tick as the miss. Every window's
-//! gate is asserted. The ball's bench also records one tick's frame path: its
-//! largest free-fall batch through `RendererInput`.
-
 use std::{
     collections::HashSet,
     sync::{Arc, RwLock},
@@ -43,7 +9,7 @@ use glam::IVec3;
 
 use atlas_rt::{
     render::region::queue::RendererInput,
-    sim::{DrainPolicy, InputSample, PlayerProfile, Push},
+    sim::{InputSample, PlayerProfile, Push},
     world::{
         World,
         diff::{
@@ -63,10 +29,6 @@ use super::{Handover, SimHost};
 
 const TICK_BUDGET: Duration = Duration::from_millis(4);
 
-/// The cost of draining one cell the budget check allows, with headroom over
-/// the 310 ns the sweep measures per drained cell at 1,000,000 active cells.
-/// The check holds it against each scene's own drained-cell count, so the bound
-/// scales with the scene rather than cutting the scene at a fixed count.
 const CELL_COST_NANOS: u64 = 600;
 
 const TICKS: usize = 60;
@@ -76,9 +38,6 @@ const OCCUPANCIES: [&str; 3] = ["synth", "church", "bistro"];
 const READY_TIMEOUT: Duration = Duration::from_secs(120);
 const TICK_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// A scene bench's per-tick wait: the ball's pile takes about 40 seconds of
-/// wall time and the rain's run runs to minutes, so a slow machine must not
-/// trip a wait meant to catch a stopped sim.
 const SCENE_TICK_TIMEOUT: Duration = Duration::from_secs(600);
 
 const FRAME: Duration = Duration::from_nanos(16_666_667);
@@ -92,18 +51,12 @@ const SYNTH_MATERIAL: u8 = 0;
 const SURFACE_SEED: u64 = 0x5EED_1234;
 const SURFACE_EXTENTS: [i32; 4] = [512, 1024, 2048, 4096];
 
-/// The surface bench's ticks, more than the sweep's: the first ticks reach the
-/// deepest level, where no cell can move, so a p95 needs more than one tick.
 const SURFACE_TICKS: usize = 256;
 
-/// The ball's fall: its lowest grains reach the floor around tick 128, so the
-/// free-fall window is the ticks before that and the pile is the ones after.
 const FREE_FALL_TICKS: usize = 128;
 
 const BALL_TICKS: usize = 190;
 
-/// The rain's plateau: a grain leaves its hole at -1024 and lands 1,023 ticks
-/// later, so the steady state starts at tick 1,024.
 const PLATEAU_FIRST: usize = 1_024;
 
 const RAIN_TICKS: usize = 1_100;
@@ -111,13 +64,6 @@ const RAIN_TICKS: usize = 1_100;
 const FREE_FALL_GATE: Duration = Duration::from_millis(10);
 const PILE_GATE: Duration = Duration::from_millis(360);
 
-/// The rain's plateau measured 143 to 160 ms p95 on this machine over six runs
-/// once the queue and the overlay held chunk masks, against 110 ms before
-/// them: a rain grain is alone in its Micro-chunk, so it pays a chunk's overlay
-/// seed and chunk's queue slot for one cell. The 120 ms the rain's own spec
-/// records is a mean over 200 ticks in the dev profile, which a release p95
-/// cannot be held against, so the gate is the measured figure with the headroom
-/// the other budgets carry.
 const PLATEAU_GATE: Duration = Duration::from_millis(180);
 
 struct SweepPoint {
@@ -165,7 +111,6 @@ fn tick_tripwire_sweep() {
     failures.assert_empty();
 }
 
-/// One `.vox` asset held parsed, or the synthesized occupancy rebuilt per point.
 enum Source {
     Asset(DotVoxData),
     Synth,
@@ -192,8 +137,6 @@ impl Source {
     }
 }
 
-/// The synthesized occupancy point: a solid cube pinned to the roof of the
-/// lattice, so the free space below it is the largest any point gets.
 fn synth_world() -> World {
     let mut world = World::default();
 
@@ -223,7 +166,6 @@ fn synth_edits() -> Vec<VoxelEdit> {
     edits
 }
 
-/// The lowest material index the world leaves free, which becomes the sand.
 fn free_material(world: &World) -> u8 {
     let mut used = [false; 256];
 
@@ -239,10 +181,6 @@ fn free_material(world: &World) -> u8 {
         .unwrap_or_else(|| panic!("the world uses every material index"))
 }
 
-/// The sand block: layers spaced one empty cell apart, so every grain has an
-/// open cell below it and the whole block moves one cell per tick. Every
-/// active cell stays in the queue for the whole run, so one tick drains all of
-/// them on every tick and the rule work is the scene's own size.
 struct Block {
     origin: IVec3,
     edge: i32,
@@ -250,9 +188,6 @@ struct Block {
 }
 
 impl Block {
-    /// Placed in the free space under the World: the top layer sits in the
-    /// first Micro-chunk row the World never reaches, and the block keeps
-    /// `TICKS` cells of descent above the lattice floor.
     fn new(active: usize, bounds: Option<(IVec3, IVec3)>) -> Self {
         let top = free_row_below(bounds);
         let floor = LATTICE_FLOOR.saturating_add(i32::try_from(TICKS).unwrap_or(i32::MAX));
@@ -293,17 +228,12 @@ impl Block {
     }
 }
 
-/// The free row below the World: the floor of the Micro-chunk row the
-/// lowest voxel sits in, minus one, so no touched chunk ever shares a row
-/// with World occupancy.
 fn free_row_below(bounds: Option<(IVec3, IVec3)>) -> i32 {
     let (min, _max) = bounds.unwrap_or((IVec3::ZERO, IVec3::ZERO));
 
     grid_origin(min, MICRO_CHUNK_LENGTH).y.saturating_sub(1)
 }
 
-/// The smallest cube holding `active` cells: the layers then number the cube
-/// root, which keeps the block inside the free space at every point of the sweep.
 fn cube_edge(active: usize) -> i32 {
     let mut edge = 1usize;
 
@@ -378,8 +308,13 @@ fn sweep(source: &Source, occupancy: &'static str, active: usize) -> SweepPoint 
     let mut host = SimHost::spawn(
         Arc::new(RwLock::new(world)),
         PlayerProfile::default(),
-        DrainPolicy::default(),
-        Handover::new(snapshots, tracked, table, None, None),
+        Handover {
+            snapshots,
+            tracked,
+            materials: table,
+            granular_cells: None,
+            emitter: None,
+        },
     )
     .unwrap_or_else(|error| panic!("the host must spawn: {error}"));
 
@@ -404,8 +339,6 @@ fn sweep(source: &Source, occupancy: &'static str, active: usize) -> SweepPoint 
     }
 }
 
-/// The activation's two pushes, taken before any frame so no tick runs
-/// ahead of the measurement.
 fn wait_ready(host: &mut SimHost) {
     let deadline = Instant::now()
         .checked_add(READY_TIMEOUT)
@@ -439,8 +372,6 @@ struct Samples {
 }
 
 impl Samples {
-    /// The measured ticks `first` to `last`, one-based and inclusive, clipped
-    /// to the ticks the run measured.
     fn window(&self, first: usize, last: usize) -> Self {
         let measured = self.wall.len();
         let start = first.saturating_sub(1).min(measured);
@@ -460,18 +391,10 @@ impl Samples {
     }
 }
 
-/// Frames at the 60 fps target against the fixed 30 Hz tick: two frames per
-/// measured tick, each carrying half a tick period rounded up, so the second
-/// frame runs the tick the report carries. The clock invariants are the same
-/// for every scene, so they are asserted here; whether a tick moved cells
-/// belongs to the scene, so the caller checks `moving`.
 fn drive(host: &mut SimHost, ticks: usize) -> Samples {
     drive_with(host, ticks, TICK_TIMEOUT, &mut |_, _| {})
 }
 
-/// The same run with the wait and the batch observer a scene bench needs: the
-/// observer sees each measured tick's index and its snapshots before the host
-/// takes them.
 fn drive_with(
     host: &mut SimHost,
     ticks: usize,
@@ -489,8 +412,8 @@ fn drive_with(
     };
 
     for tick_index in 1..=ticks {
-        host.frame(FRAME, InputSample::default());
-        host.frame(FRAME, InputSample::default());
+        host.handle.frame(FRAME, InputSample::default());
+        host.handle.frame(FRAME, InputSample::default());
 
         let push = recv(host, timeout, "a measured tick");
 
@@ -544,10 +467,6 @@ fn nearest_rank<T: Copy + Ord + Default>(samples: &[T]) -> T {
         .unwrap_or_default()
 }
 
-/// The p95 timings of one measured scene, the tick's touched Micro-chunk
-/// count, and the rule work one drained cell costs. The per-cell figure is what
-/// the budget check holds, since a tick drains the whole queue; the whole
-/// tick's 4 ms tripwire is classified beside it.
 #[derive(Clone, Copy, Default)]
 struct TickTimings {
     tick_p95: Duration,
@@ -580,9 +499,6 @@ impl TickTimings {
         }
     }
 
-    /// The rule work per drained cell is what the budget check holds, so the
-    /// bound follows the scene. The 4 ms tripwire is the whole tick and is
-    /// reported beside it.
     fn budget_check(&self, label: &str) -> Result<(), String> {
         if self.per_cell_overrun() {
             return Err(format!(
@@ -594,21 +510,14 @@ impl TickTimings {
         Ok(())
     }
 
-    /// Whether the rule work crosses the per-cell budget, which is the failure
-    /// the check asserts.
     fn per_cell_overrun(&self) -> bool {
         self.per_cell_nanos > CELL_COST_NANOS
     }
 
-    /// Whether the rule work crossed the 4 ms tripwire at a per-cell cost
-    /// inside the budget, which is a large scene draining as designed rather
-    /// than a regression.
     fn drain_over_tripwire(&self) -> bool {
         self.eval_p95 > TICK_BUDGET && !self.per_cell_overrun()
     }
 
-    /// Whether the whole tick is over the 4 ms tripwire with its rule work
-    /// inside it, so the crossing sits in the commit window.
     fn commit_overrun(&self) -> bool {
         self.eval_p95 <= TICK_BUDGET && self.tick_p95 > TICK_BUDGET
     }
@@ -626,8 +535,6 @@ impl TickTimings {
     }
 }
 
-/// Collects each over-budget point's message, so one sweep reports every point
-/// that failed rather than the first.
 #[derive(Default)]
 struct Failures(String);
 
@@ -707,9 +614,6 @@ fn print_crossings(points: &[SweepPoint]) {
     }
 }
 
-/// One generated surface's measured ticks: the extent, the Falling granular
-/// cells its Generation wrote, the activation before the first tick, and the
-/// tick timings they settled under.
 struct SurfacePoint {
     extent: i32,
     voxels: usize,
@@ -719,12 +623,6 @@ struct SurfacePoint {
     moving: usize,
 }
 
-/// Runs one generated surface through the real host: generate, emit, activate
-/// with the generator's own grain list, then drive the measured ticks. A
-/// Generated World's Sand surface is Falling granular wherever the column
-/// surface sits below ground level, so the grain count runs to millions. The
-/// activation is measured too, because it seeds the queue with every one of
-/// those grains.
 fn surface_point(extent: i32) -> SurfacePoint {
     let params = GenerationParams::new(SURFACE_SEED, IVec3::splat(extent));
     let generated = generate(&Progress::generate_path(), params)
@@ -743,14 +641,13 @@ fn surface_point(extent: i32) -> SurfacePoint {
     let mut host = SimHost::spawn(
         Arc::new(RwLock::new(generated.world)),
         PlayerProfile::default(),
-        DrainPolicy::default(),
-        Handover::new(
+        Handover {
             snapshots,
             tracked,
-            generated.materials,
-            Some(generated.granular_cells),
-            None,
-        ),
+            materials: generated.materials,
+            granular_cells: Some(generated.granular_cells),
+            emitter: None,
+        },
     )
     .unwrap_or_else(|error| panic!("the host must spawn: {error}"));
 
@@ -807,11 +704,6 @@ fn print_surface_row(point: &SurfacePoint) {
     );
 }
 
-/// The generated-surface tripwire. A full-lattice Generation writes about
-/// eight and a half million Falling granular surface cells, and one tick drains
-/// all of them, so the rule work is the scene's own size at every extent. The
-/// budget check holds the per-cell cost, and the commit window is reported
-/// rather than asserted on.
 #[test]
 #[ignore = "bench: cargo test --release generated_surface_tick_timings -- --ignored --nocapture"]
 fn generated_surface_tick_timings() {
@@ -849,7 +741,6 @@ fn generated_surface_tick_timings() {
     failures.assert_empty();
 }
 
-/// One measured tick range and the p95 whole tick it is held to.
 #[derive(Clone, Copy)]
 struct Window {
     name: &'static str,
@@ -863,8 +754,6 @@ impl Window {
         timings.tick_p95 <= self.gate
     }
 
-    /// `ok`, or the name of the miss: the whole tick is the only metric the
-    /// gate holds, so a miss is named for it.
     fn verdict(&self, timings: &TickTimings) -> &'static str {
         if self.met(timings) { "ok" } else { "TICK" }
     }
@@ -951,8 +840,6 @@ fn print_window_row(report: &WindowReport) {
     );
 }
 
-/// One tick's snapshots through the input worker: the submit cost, and the
-/// apply and pack the worker does. Recorded, never asserted.
 fn print_frame_path(batch: &[MicroChunkSnapshot]) {
     let input = RendererInput::new()
         .unwrap_or_else(|error| panic!("the renderer input must start: {error}"));
@@ -978,10 +865,6 @@ fn print_frame_path(batch: &[MicroChunkSnapshot]) {
     );
 }
 
-/// The sand ball's tripwire: about 1.1 million grains falling 128 cells to a
-/// one-cell floor, then the pile that settles on it. The free fall is one rigid
-/// translation, so it repeats one rule decision a million times; the pile is
-/// what the body costs once the grains stop agreeing.
 #[test]
 #[ignore = "bench: cargo test --release sand_ball_tick_timings -- --ignored --nocapture"]
 fn sand_ball_tick_timings() {
@@ -1004,14 +887,13 @@ fn sand_ball_tick_timings() {
     let mut host = SimHost::spawn(
         Arc::new(RwLock::new(generated.world)),
         PlayerProfile::default(),
-        DrainPolicy::Runs,
-        Handover::new(
+        Handover {
             snapshots,
             tracked,
-            generated.materials,
-            Some(generated.granular_cells),
-            None,
-        ),
+            materials: generated.materials,
+            granular_cells: Some(generated.granular_cells),
+            emitter: None,
+        },
     )
     .unwrap_or_else(|error| panic!("the host must spawn: {error}"));
 
@@ -1057,10 +939,6 @@ fn sand_ball_tick_timings() {
     failures.assert_empty();
 }
 
-/// The rain's tripwire: grains planted a tick through the plate's holes, each
-/// falling 1,023 cells to the floor. The plateau is the steady state, where the
-/// grains leaving a hole and the ones landing are both in flight, so the tick's
-/// chunk churn is at its own size.
 #[test]
 #[ignore = "bench: cargo test --release raining_tick_timings -- --ignored --nocapture"]
 fn raining_tick_timings() {
@@ -1082,8 +960,13 @@ fn raining_tick_timings() {
     let mut host = SimHost::spawn(
         Arc::new(RwLock::new(generated.world)),
         PlayerProfile::default(),
-        DrainPolicy::PerCell,
-        Handover::new(snapshots, tracked, generated.materials, None, Some(emitter)),
+        Handover {
+            snapshots,
+            tracked,
+            materials: generated.materials,
+            granular_cells: None,
+            emitter: Some(emitter),
+        },
     )
     .unwrap_or_else(|error| panic!("the host must spawn: {error}"));
 
@@ -1237,8 +1120,6 @@ fn the_sand_block_holds_the_active_count() {
     assert!(placed.iter().all(|cell| in_lattice(*cell)));
 }
 
-/// A run whose tick `n` costs `n` milliseconds, queues `n` cells and processes
-/// ten times `n`, so a window's p95 names the tick it came from.
 fn sample_run(ticks: usize) -> Samples {
     let mut samples = Samples {
         wall: Vec::new(),

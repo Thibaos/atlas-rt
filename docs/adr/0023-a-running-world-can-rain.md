@@ -72,3 +72,7 @@ accepted (2026-10-22). Adds the emitter to the supply and the activation, and
 plants from it at commit. Leaves
 [0021](0021-drain-the-whole-queue.md)'s per-cell tripwire and
 [0022](0022-serve-each-tick-as-it-finishes.md)'s per-tick push unchanged.
+
+Amended (simplification pass, 2026-12-14): the standalone frame log is removed.
+Emission counters remain in `UpdateReport`, and nothing prints them. See
+[0026](0026-one-world-map-and-per-cell-simulation.md).

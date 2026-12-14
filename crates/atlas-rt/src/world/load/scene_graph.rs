@@ -3,135 +3,95 @@ use std::ops::Mul;
 use dot_vox::{DotVoxData, Rotation, SceneNode, Voxel};
 use glam::{IVec3, UVec3};
 
-#[cfg(test)]
-use glam::{Mat4, Vec3A, Vec3Swizzles};
+use crate::world::grid;
 
-use crate::world::{InsertResult, World, grid};
+pub(crate) type PlacedModel<'scene> = (IVec3, Rotation, UVec3, &'scene [Voxel]);
 
-pub struct SceneGraphTraverser<'world, 'scene> {
-    pub world: &'world mut World,
-    pub scene: &'scene DotVoxData,
-    pub models: Vec<(IVec3, Rotation, UVec3, &'scene [Voxel])>,
+pub(crate) fn placements(scene: &DotVoxData) -> Vec<PlacedModel<'_>> {
+    if scene.scenes.is_empty() {
+        return scene
+            .models
+            .iter()
+            .filter(|model| !model.voxels.is_empty())
+            .map(|model| {
+                let size = UVec3::new(model.size.x, model.size.y, model.size.z);
+
+                (
+                    IVec3::new(size.x as i32 / 2, size.y as i32 / 2 - 1, size.z as i32 / 2),
+                    Rotation::IDENTITY,
+                    size,
+                    model.voxels.as_slice(),
+                )
+            })
+            .collect();
+    }
+
+    let mut placed = Vec::new();
+
+    collect(scene, 0, IVec3::ZERO, Rotation::IDENTITY, &mut placed);
+
+    placed
 }
 
-impl SceneGraphTraverser<'_, '_> {
-    pub fn traverse(&mut self) -> usize {
-        if self.scene.scenes.is_empty() {
-            let mut clipped = 0usize;
-            for voxel in self.scene.models.iter().flat_map(|model| &model.voxels) {
-                if self.world.insert(
-                    IVec3::new(i32::from(voxel.x), i32::from(voxel.z), i32::from(voxel.y)),
-                    u32::from(voxel.i),
-                ) == InsertResult::Clipped
-                {
-                    clipped = clipped.saturating_add(1);
-                }
-            }
-            clipped
-        } else {
-            self.traverse_recursive(0, IVec3::ZERO, Rotation::IDENTITY);
-            0
+fn collect<'scene>(
+    scene: &'scene DotVoxData,
+    node: u32,
+    translation: IVec3,
+    rotation: Rotation,
+    placed: &mut Vec<PlacedModel<'scene>>,
+) {
+    let Some(node) = scene.scenes.get(node as usize) else {
+        panic!("scene node {node} out of range");
+    };
+
+    match node {
+        SceneNode::Transform { frames, child, .. } => {
+            let [frame] = &frames[..] else {
+                panic!(
+                    "transform node must have exactly one frame, got {}",
+                    frames.len()
+                );
+            };
+
+            let translation =
+                translation.saturating_add(frame.position().map_or(IVec3::ZERO, |position| {
+                    IVec3::new(position.x, position.y, position.z)
+                }));
+            let rotation = rotation.mul(frame.orientation().unwrap_or(Rotation::IDENTITY));
+
+            collect(scene, *child, translation, rotation, placed);
         }
-    }
-
-    fn traverse_recursive(&mut self, node: u32, translation: IVec3, rotation: Rotation) {
-        let Some(node) = self
-            .scene
-            .scenes
-            .get(usize::try_from(node).unwrap_or(usize::MAX))
-        else {
-            panic!("scene node {node} out of range");
-        };
-
-        match node {
-            SceneNode::Transform { frames, child, .. } => {
-                let [frame] = &frames[..] else {
-                    panic!(
-                        "transform node must have exactly one frame, got {}",
-                        frames.len()
-                    );
-                };
-
-                let this_translation = frame.position().map_or(IVec3::ZERO, |position| IVec3 {
-                    x: position.x,
-                    y: position.y,
-                    z: position.z,
-                });
-
-                let this_rotation = frame.orientation().unwrap_or(Rotation::IDENTITY);
-
-                let translation = translation.saturating_add(this_translation);
-
-                self.traverse_recursive(*child, translation, compose(rotation, this_rotation));
-            }
-            SceneNode::Group { children, .. } => {
-                for child in children {
-                    self.traverse_recursive(*child, translation, rotation);
-                }
-            }
-            SceneNode::Shape { models, .. } => {
-                let [shape_model] = models.as_slice() else {
-                    panic!(
-                        "shape node must have exactly one model, got {}",
-                        models.len()
-                    );
-                };
-
-                let scene = self.scene;
-                let model = scene
-                    .models
-                    .get(usize::try_from(shape_model.model_id).unwrap_or(usize::MAX))
-                    .unwrap_or_else(|| panic!("shape model {} out of range", shape_model.model_id));
-
-                if model.voxels.is_empty() {
-                    return;
-                }
-
-                let size = model.size;
-
-                self.models.push((
-                    translation,
-                    rotation,
-                    UVec3::new(size.x, size.y, size.z),
-                    model.voxels.as_slice(),
-                ));
+        SceneNode::Group { children, .. } => {
+            for child in children {
+                collect(scene, *child, translation, rotation, placed);
             }
         }
-    }
+        SceneNode::Shape { models, .. } => {
+            let [shape_model] = models.as_slice() else {
+                panic!(
+                    "shape node must have exactly one model, got {}",
+                    models.len()
+                );
+            };
 
-    #[cfg(test)]
-    pub(crate) fn legacy_float_transform(
-        translation: IVec3,
-        rotation: Rotation,
-        size: UVec3,
-    ) -> Mat4 {
-        use std::ops::{Add, Mul, Sub};
+            let model = scene
+                .models
+                .get(shape_model.model_id as usize)
+                .unwrap_or_else(|| panic!("shape model {} out of range", shape_model.model_id));
 
-        use glam::Quat;
+            if model.voxels.is_empty() {
+                return;
+            }
 
-        let mut translation = translation.as_vec3a().xzy();
-        translation.z *= -1.0;
+            let size = model.size;
 
-        let (quat, scale) = rotation.to_quat_scale();
-        let quat = Quat::from_array(quat);
-        let quat = Quat::from_xyzw(quat.x, quat.z, -quat.y, quat.w);
-        let scale = Vec3A::from_array(scale).xzy();
-
-        let mut offset = Vec3A::new(
-            if size.x.is_multiple_of(2) { 0.0 } else { 0.5 },
-            if size.z.is_multiple_of(2) { 0.0 } else { 0.5 },
-            if size.y.is_multiple_of(2) { 0.0 } else { -0.5 },
-        );
-
-        offset = quat.mul_vec3a(offset);
-
-        let center = quat.mul_vec3a(size.xzy().as_vec3a().mul(0.5));
-
-        Mat4::from_scale_rotation_translation(
-            scale.into(),
-            quat,
-            translation.sub(center.mul(scale)).add(offset).into(),
-        )
+            placed.push((
+                translation,
+                rotation,
+                UVec3::new(size.x, size.y, size.z),
+                model.voxels.as_slice(),
+            ));
+        }
     }
 }
 
@@ -143,50 +103,31 @@ pub struct VoxelPlacement {
 }
 
 impl VoxelPlacement {
-    #[must_use]
-    /// # Panics
-    ///
-    /// Panics if rotation is zero
     pub fn new(translation: IVec3, rotation: Rotation, size: UVec3) -> Self {
         let columns = rotation.to_cols_array_2d();
-        let one = 1.0_f32.to_bits();
-        let minus_one = (-1.0_f32).to_bits();
+        let mut model_rows = [IVec3::ZERO; 3];
 
-        let unit_row = |row: &[f32; 3]| -> IVec3 {
-            let mut picked: Option<(usize, i32)> = None;
-            for (column, value) in row.iter().enumerate() {
-                let sign = match value.to_bits() {
-                    bits if bits == one => 1,
-                    bits if bits == minus_one => -1,
-                    _ => 0,
-                };
-
-                if sign == 0 {
+        for (column, values) in columns.iter().enumerate() {
+            for (row, value) in values.iter().enumerate() {
+                if *value == 0.0 {
                     continue;
                 }
 
                 assert!(
-                    picked.is_none(),
-                    "rotation row {row:?} is not a signed permutation"
+                    model_rows[row] == IVec3::ZERO && value.abs() == 1.0,
+                    "rotation is not a signed permutation"
                 );
 
-                picked = Some((column, sign));
+                let mut unit = [0; 3];
+                unit[column] = if *value > 0.0 { 1 } else { -1 };
+                model_rows[row] = IVec3::from_array(unit);
             }
+        }
 
-            match picked
-                .unwrap_or_else(|| panic!("rotation row {row:?} is not a signed permutation"))
-            {
-                (0, sign) => IVec3::new(sign, 0, 0),
-                (1, sign) => IVec3::new(0, sign, 0),
-                (_, sign) => IVec3::new(0, 0, sign),
-            }
-        };
-
-        let model_rows = [
-            unit_row(&[columns[0][0], columns[1][0], columns[2][0]]),
-            unit_row(&[columns[0][1], columns[1][1], columns[2][1]]),
-            unit_row(&[columns[0][2], columns[1][2], columns[2][2]]),
-        ];
+        assert!(
+            model_rows.iter().all(|row| *row != IVec3::ZERO),
+            "rotation is not a signed permutation"
+        );
 
         let determinant = model_rows[0].dot(model_rows[1].cross(model_rows[2]));
 
@@ -202,64 +143,26 @@ impl VoxelPlacement {
         }
     }
 
-    /// # Panics
-    ///
-    /// Panics if the model size is greater than 256
-    #[must_use]
     pub fn misses_lattice(&self) -> bool {
+        let (min, max) = self.projected_bounds();
         let half = grid::LATTICE_HALF_EXTENT.cast_signed();
-        let neg_half = half.wrapping_neg();
 
-        let corner = |extent: u32| {
-            u8::try_from(extent.min(256).saturating_sub(1))
-                .unwrap_or_else(|_| panic!("model extent {extent} out of voxel range"))
-        };
-        let low = self.project(0, 0, 0);
-        let high = self.project(
-            i32::from(corner(self.size.x)),
-            i32::from(corner(self.size.y)),
-            i32::from(corner(self.size.z)),
-        );
-        let min = low.min(high);
-        let max = low.max(high);
-
-        min.x >= half
-            || min.y >= half
-            || min.z >= half
-            || max.x < neg_half
-            || max.y < neg_half
-            || max.z < neg_half
+        min.cmpge(IVec3::splat(half)).any() || max.cmplt(IVec3::splat(-half)).any()
     }
 
-    #[must_use]
     pub fn in_lattice_capacity(&self, voxels: u64) -> u64 {
-        let corner = |extent: u32| i32::try_from(extent.saturating_sub(1)).unwrap_or(i32::MAX);
-        let low = self.project(0, 0, 0);
-        let high = self.project(
-            corner(self.size.x),
-            corner(self.size.y),
-            corner(self.size.z),
-        );
-        let min = low.min(high);
-        let max = low.max(high);
-
+        let (min, max) = self.projected_bounds();
         let half = grid::LATTICE_HALF_EXTENT.cast_signed();
-        let neg_half = half.wrapping_neg();
-        let high_edge = half.saturating_sub(1);
 
         let span = |lo: i32, hi: i32| -> u64 {
-            let lo = lo.max(neg_half);
-            let hi = hi.min(high_edge);
+            let lo = lo.max(-half);
+            let hi = hi.min(half - 1);
 
             if hi < lo {
                 return 0;
             }
 
-            let length = i64::from(hi)
-                .saturating_sub(i64::from(lo))
-                .saturating_add(1);
-
-            u64::try_from(length).unwrap_or(u64::MAX)
+            (hi - lo + 1) as u64
         };
 
         span(min.x, max.x)
@@ -268,25 +171,18 @@ impl VoxelPlacement {
             .min(voxels)
     }
 
-    /// The Region-index bounding box of every position this placement can
-    /// produce, from the two opposite model corners.
-    #[must_use]
-    pub fn region_bounds(&self) -> (IVec3, IVec3) {
-        let corner =
-            |extent: u32| i32::try_from(extent.min(256).saturating_sub(1)).unwrap_or(i32::MAX);
+    fn projected_bounds(&self) -> (IVec3, IVec3) {
+        let corner = |extent: u32| extent.min(256).saturating_sub(1) as i32;
         let low = self.project(0, 0, 0);
         let high = self.project(
             corner(self.size.x),
             corner(self.size.y),
             corner(self.size.z),
         );
-        let min = low.min(high);
-        let max = low.max(high);
 
-        (grid::region_index_of(min), grid::region_index_of(max))
+        (low.min(high), low.max(high))
     }
 
-    #[must_use]
     pub fn place(&self, voxel: Voxel) -> IVec3 {
         self.project(i32::from(voxel.x), i32::from(voxel.y), i32::from(voxel.z))
     }
@@ -307,18 +203,10 @@ impl VoxelPlacement {
 }
 
 fn half_center(size: u32, determinant: i32) -> i32 {
-    let half = if determinant < 0 {
-        size.div_euclid(2).saturating_add(size & 1)
-    } else {
-        size.div_euclid(2)
-    };
+    let half = size / 2 + if determinant < 0 { size & 1 } else { 0 };
 
     i32::try_from(half)
         .unwrap_or_else(|_| panic!("model size {size} too large for integer placement"))
-}
-
-fn compose(rotation: Rotation, next: Rotation) -> Rotation {
-    rotation.mul(next)
 }
 
 #[cfg(test)]

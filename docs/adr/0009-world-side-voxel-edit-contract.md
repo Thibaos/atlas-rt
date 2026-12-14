@@ -72,6 +72,12 @@ about 10.5 µs the 512 `get_voxel` probes cost (ticket 14). The probe path is th
 fallback for an entryless Micro-chunk in the Region store. The rejection of a
 supplementary chunk occupancy index and its reopen trigger still stand.
 
+Amended (simplification pass, 2026-12-14): the Region store and its entryless
+probe fallback are removed. The World is a `BTreeMap` keyed by Micro-chunk
+origin, and the compile reads each touched chunk from it. Edits still happen
+only through `edit_world`. See
+[0026](0026-one-world-map-and-per-cell-simulation.md).
+
 ## Considered Options
 
 - **Per-voxel messages to the renderer**. Rejected: non-idempotent, demands

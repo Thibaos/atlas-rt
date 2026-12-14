@@ -1,7 +1,7 @@
 use std::{error::Error, fmt, fmt::Display};
 
 use glam::IVec3;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 
 use crate::world::{
     World,
@@ -10,8 +10,8 @@ use crate::world::{
         batch::{Batch, TrackedCoords, plan_edit},
         snapshot::MicroChunkSnapshot,
     },
-    grid::{MICRO_CHUNK_LENGTH, grid_origin, in_lattice, region_index_in_lattice, region_index_of},
-    micro::{self, MICRO_BYTES, MICRO_CELLS, MicroChunk, MicroChunkError},
+    grid::{MICRO_CHUNK_LENGTH, grid_origin, in_lattice},
+    micro::{self, MICRO_BYTES, MICRO_CELLS, MicroChunk},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,11 +27,6 @@ pub struct VoxelEdit {
 }
 
 impl VoxelEdit {
-    /// Whether the edit disagrees with `world`: a `Set` of the material the
-    /// cell already holds and a `Clear` of an empty cell agree and resolve
-    /// as no-ops. An edit outside the lattice always disagrees, so
-    /// validation still gets its turn.
-    #[must_use]
     pub fn disagrees_with(&self, world: &World) -> bool {
         if !in_lattice(self.position) {
             return true;
@@ -46,12 +41,6 @@ impl VoxelEdit {
     }
 }
 
-/// A Micro-chunk as a host commands it.
-///
-/// The origin and the payload: the occupancy mask, and the material indices of
-/// the occupied cells in ascending cell-index order. Diffed against the World
-/// at commit, so a later write never derives a no-op against a World that lacks
-/// an earlier one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MicroChunkEdit {
     pub origin: IVec3,
@@ -59,35 +48,30 @@ pub struct MicroChunkEdit {
 }
 
 impl MicroChunkEdit {
-    /// The edits that turn `world`'s copy of this Micro-chunk into the raw
-    /// chunk, in ascending cell-index order. A cell already holding what the
-    /// chunk asks for contributes nothing.
-    ///
-    /// # Errors
-    ///
-    /// Returns an [`EditError`] naming the origin when it sits outside the
-    /// lattice or off the Micro-chunk grid, and when the materials do not
-    /// match the mask's occupancy.
     pub fn diff(&self, world: &World) -> Result<Vec<VoxelEdit>, EditError> {
-        let chunk = self.chunk.as_ref();
+        let chunk = &self.chunk;
 
-        validate_entry(self.origin, chunk.mask, chunk.materials)?;
+        if !in_lattice(self.origin) {
+            return Err(EditError::rejected(self.origin, EditReason::OutsideLattice));
+        }
+
+        if grid_origin(self.origin, MICRO_CHUNK_LENGTH) != self.origin {
+            return Err(EditError::rejected(self.origin, EditReason::NotChunkOrigin));
+        }
 
         let mut edits = Vec::new();
         let mut next_material = 0usize;
 
         for index in 0..MICRO_CELLS {
-            let occupied = chunk.occupied_cell(index);
+            let occupied = micro::occupied_cell(chunk.mask(), index);
 
-            let incoming = if occupied {
-                let material = chunk.materials.get(next_material).copied();
-                next_material = next_material.saturating_add(1);
+            let incoming = occupied.then(|| {
+                let material = chunk.materials()[next_material];
+                next_material += 1;
                 material
-            } else {
-                None
-            };
+            });
 
-            let position = self.origin.saturating_add(micro::cell_offset(index));
+            let position = self.origin + micro::cell_offset(index);
             let current = world.get_voxel(&position);
 
             match (incoming, current) {
@@ -108,43 +92,12 @@ impl MicroChunkEdit {
     }
 }
 
-/// The checks a whole-entry write shares with the edit path: the origin sits
-/// in the lattice on the Micro-chunk grid, which puts every cell it covers in
-/// the lattice too, and the materials match the mask's occupancy.
-pub(in crate::world) fn validate_entry(
-    origin: IVec3,
-    mask: &[u8; MICRO_BYTES],
-    materials: &[u8],
-) -> Result<(), EditError> {
-    if !in_lattice(origin) {
-        return Err(EditError::rejected(origin, EditReason::OutsideLattice));
-    }
-
-    if grid_origin(origin, MICRO_CHUNK_LENGTH) != origin {
-        return Err(EditError::rejected(origin, EditReason::NotChunkOrigin));
-    }
-
-    if let Err(error) = micro::check_material_count(mask, materials) {
-        let MicroChunkError::MaterialCount { occupied, given } = error;
-
-        return Err(EditError::rejected(
-            origin,
-            EditReason::MaterialCount { occupied, given },
-        ));
-    }
-
-    Ok(())
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EditReason {
     OutsideLattice,
-    RegionOutsideLattice,
     NotChunkOrigin,
-    MaterialCount { occupied: usize, given: usize },
 }
 
-/// Why a Voxel edit batch was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Refusal {
     Rejected { position: IVec3, reason: EditReason },
@@ -169,17 +122,8 @@ impl Display for EditError {
         match self.0 {
             Refusal::Rejected { position, reason } => match reason {
                 EditReason::OutsideLattice => write!(f, "voxel {position} is outside the lattice"),
-                EditReason::RegionOutsideLattice => {
-                    write!(
-                        f,
-                        "the region holding voxel {position} is outside the lattice"
-                    )
-                }
                 EditReason::NotChunkOrigin => {
                     write!(f, "voxel {position} is not a Micro-chunk origin")
-                }
-                EditReason::MaterialCount { occupied, given } => {
-                    write!(f, "{}", MicroChunkError::MaterialCount { occupied, given })
                 }
             },
             Refusal::OverBudget { count, limit } => write!(
@@ -192,52 +136,26 @@ impl Display for EditError {
 
 impl Error for EditError {}
 
-/// Mutates `world`, compiles every Micro-chunk the edits touch, and returns the
-/// snapshots to submit with the tracked set they leave behind.
-///
-/// The edits are validated, and the batch is checked against the World's cell
-/// budget, from the starting world before any of them is applied, so a refused
-/// batch leaves the world, the tracked set, and the snapshots exactly as they
-/// were.
-///
-/// # Errors
-///
-/// Returns an [`EditError`] naming the position when an edit lies outside the
-/// voxel lattice or its Micro-chunk lies outside the renderer lattice, and
-/// naming the count when the batch would carry the World past its cell budget.
 pub fn edit_world(
     world: &mut World,
     edits: &[VoxelEdit],
     tracked: &TrackedCoords,
 ) -> Result<Batch, EditError> {
-    Ok(plan_edit(apply_edits(world, edits)?, tracked))
-}
-
-/// Mutates `world` and compiles every Micro-chunk the edits touch, without
-/// planning the tracked set, so a caller that merges several lists plans the
-/// one merged list against its own tracked set.
-///
-/// The edits are validated, and the batch is checked against the World's cell
-/// budget, from the starting world before any of them is applied, so a refused
-/// batch leaves the world exactly as it was.
-///
-/// # Errors
-///
-/// Returns an [`EditError`] naming the position when an edit lies outside the
-/// voxel lattice or its Micro-chunk lies outside the renderer lattice, and
-/// naming the count when the batch would carry the World past its cell budget.
-pub(crate) fn apply_edits(
-    world: &mut World,
-    edits: &[VoxelEdit],
-) -> Result<Vec<MicroChunkSnapshot>, EditError> {
-    for edit in edits {
-        validate(edit)?;
+    if let Some(edit) = edits.iter().find(|edit| !in_lattice(edit.position)) {
+        return Err(EditError::rejected(
+            edit.position,
+            EditReason::OutsideLattice,
+        ));
     }
 
     let limit = cell_budget();
 
     if limit != usize::MAX {
-        check_cell_budget(projected_count(world, edits), limit)?;
+        let projected = projected_count(world, edits);
+
+        if projected > limit {
+            return Err(EditError::over_budget(projected, limit));
+        }
     }
 
     for edit in edits {
@@ -247,265 +165,57 @@ pub(crate) fn apply_edits(
         }
     }
 
-    Ok(chunks_touched(edits)
-        .iter()
-        .map(|origin| compile_chunk(world, *origin))
-        .collect())
-}
-
-/// Refuses a batch whose projected cell count passes `limit`.
-///
-/// # Errors
-///
-/// Returns [`EditError`] naming the projected count when it exceeds the budget.
-pub(crate) const fn check_cell_budget(projected: usize, limit: usize) -> Result<(), EditError> {
-    if projected > limit {
-        return Err(EditError::over_budget(projected, limit));
-    }
-
-    Ok(())
-}
-
-/// The World's count after `edits` apply, without mutating it.
-///
-/// Each touched Micro-chunk folds its edits onto a copy of its Occupancy mask,
-/// and the result is the starting count plus the sum of the chunks' popcount
-/// deltas. A repeated position is idempotent against the mask. A chunk the
-/// store keeps no entry for falls back to a per-position overlay.
-pub(crate) fn projected_count(world: &World, edits: &[VoxelEdit]) -> usize {
-    let mut projected = world.voxel_count();
-    let mut masks: FxHashMap<IVec3, ([u8; MICRO_BYTES], usize)> = FxHashMap::default();
-    let mut fallback: FxHashMap<IVec3, bool> = FxHashMap::default();
-    let mut fallback_chunks: FxHashSet<IVec3> = FxHashSet::default();
-
-    for edit in edits {
-        let origin = grid_origin(edit.position, MICRO_CHUNK_LENGTH);
-        let cell = micro::mask_index(edit.position.saturating_sub(origin));
-        let occupied = matches!(edit.change, VoxelChange::Set(_));
-
-        if let Some((mask, _)) = masks.get_mut(&origin) {
-            micro::set_cell(mask, cell, occupied);
-            continue;
-        }
-
-        if fallback_chunks.contains(&origin) {
-            fold(&mut fallback, &mut projected, world, edit);
-            continue;
-        }
-
-        if let Some(entry) = world.chunk_entry(origin) {
-            let mut mask = *entry.mask;
-            let before_cells = entry.materials.len();
-            micro::set_cell(&mut mask, cell, occupied);
-            masks.insert(origin, (mask, before_cells));
-        } else {
-            fallback_chunks.insert(origin);
-            fold(&mut fallback, &mut projected, world, edit);
-        }
-    }
-
-    for (mask, before_cells) in masks.values() {
-        let after_cells = micro::occupied_count(mask);
-        projected = projected
-            .saturating_add(after_cells)
-            .saturating_sub(*before_cells);
-    }
-
-    projected
-}
-
-fn fold(
-    pending: &mut FxHashMap<IVec3, bool>,
-    projected: &mut usize,
-    world: &World,
-    edit: &VoxelEdit,
-) {
-    let occupied = *pending
-        .entry(edit.position)
-        .or_insert_with(|| world.contains(&edit.position));
-
-    match edit.change {
-        VoxelChange::Set(_) => {
-            if !occupied {
-                *projected = projected.saturating_add(1);
-            }
-
-            pending.insert(edit.position, true);
-        }
-        VoxelChange::Clear => {
-            if occupied {
-                *projected = projected.saturating_sub(1);
-            }
-
-            pending.insert(edit.position, false);
-        }
-    }
-}
-
-/// The refusal-check shapes the decision measured against the installed
-/// per-Micro-chunk fold: the original per-position overlay, a sorted fold, and
-/// an apply-then-rollback. `budget_projection_timings` compares their counts
-/// against [`projected_count`] and times them.
-#[cfg(test)]
-pub(in crate::world) mod projection_candidates {
-    use glam::IVec3;
-    use rustc_hash::FxHashMap;
-
-    use crate::world::{
-        World,
-        diff::edit::{VoxelChange, VoxelEdit},
-    };
-
-    use super::fold;
-
-    /// The per-position overlay `edit_world` ran before the per-Micro-chunk fold
-    /// was installed.
-    pub(in crate::world) fn overlay(world: &World, edits: &[VoxelEdit]) -> usize {
-        let mut projected = world.voxel_count();
-        let mut pending: FxHashMap<IVec3, bool> = FxHashMap::default();
-
-        for edit in edits {
-            fold(&mut pending, &mut projected, world, edit);
-        }
-
-        projected
-    }
-
-    /// Sorts the edits by position, so the last edit of a position decides its
-    /// final occupancy and the World is read once per distinct position.
-    pub(in crate::world) fn sorted(world: &World, edits: &[VoxelEdit]) -> usize {
-        let mut order: Vec<(IVec3, u32)> = edits
-            .iter()
-            .enumerate()
-            .map(|(index, edit)| (edit.position, u32::try_from(index).unwrap_or(u32::MAX)))
-            .collect();
-
-        order.sort_unstable_by_key(|&(position, index)| (position.to_array(), index));
-
-        let mut projected = world.voxel_count();
-        let mut start = 0;
-
-        while start < order.len() {
-            let position = order[start].0;
-            let mut end = start;
-
-            while end < order.len() && order[end].0 == position {
-                end += 1;
-            }
-
-            let last = edits[order[end - 1].1 as usize].change;
-            let occupied = world.contains(&position);
-
-            match last {
-                VoxelChange::Set(_) if !occupied => projected = projected.saturating_add(1),
-                VoxelChange::Clear if occupied => projected = projected.saturating_sub(1),
-                _ => {}
-            }
-
-            start = end;
-        }
-
-        projected
-    }
-
-    /// Applies the batch in place, reads the maintained cell counter, and
-    /// restores every touched position from its captured original. The bench
-    /// rolls back unconditionally so the World it measures against is
-    /// unchanged; production would roll back only on a refusal.
-    pub(in crate::world) fn apply_then_rollback(world: &mut World, edits: &[VoxelEdit]) -> usize {
-        let mut originals: Vec<Option<u8>> = Vec::with_capacity(edits.len());
-
-        for edit in edits {
-            originals.push(world.get_voxel(&edit.position));
-
-            match edit.change {
-                VoxelChange::Set(material) => world.set_voxel(edit.position, material),
-                VoxelChange::Clear => world.clear_voxel(edit.position),
-            }
-        }
-
-        let projected = world.voxel_count();
-
-        for (edit, original) in edits.iter().zip(originals).rev() {
-            match original {
-                Some(material) => world.set_voxel(edit.position, material),
-                None => world.clear_voxel(edit.position),
-            }
-        }
-
-        projected
-    }
-}
-
-fn validate(edit: &VoxelEdit) -> Result<(), EditError> {
-    let fail = |reason| Err(EditError::rejected(edit.position, reason));
-
-    if !in_lattice(edit.position) {
-        return fail(EditReason::OutsideLattice);
-    }
-
-    // today's voxel lattice implies the region lattice, so this arm is
-    // unreachable; `submit_batch` asserts on an out-of-lattice region, so the
-    // guard stays for the day the two bounds diverge
-    if !region_index_in_lattice(region_index_of(edit.position)) {
-        return fail(EditReason::RegionOutsideLattice);
-    }
-
-    Ok(())
-}
-
-/// The Micro-chunks the edits touch, in first-touch order and deduplicated.
-pub(in crate::world) fn chunks_touched(edits: &[VoxelEdit]) -> Vec<IVec3> {
-    let mut seen: FxHashSet<IVec3> = FxHashSet::default();
     let mut touched: Vec<IVec3> = Vec::with_capacity(edits.len());
 
     for edit in edits {
         let origin = grid_origin(edit.position, MICRO_CHUNK_LENGTH);
 
-        if seen.insert(origin) {
+        if !touched.contains(&origin) {
             touched.push(origin);
         }
     }
 
-    touched
+    let snapshots: Vec<MicroChunkSnapshot> = touched
+        .into_iter()
+        .map(|origin| {
+            world.chunk_entry(origin).map_or_else(
+                || MicroChunkSnapshot::cleared(origin),
+                |chunk| MicroChunkSnapshot {
+                    global_coords: origin,
+                    chunk: chunk.clone(),
+                },
+            )
+        })
+        .collect();
+
+    Ok(plan_edit(snapshots, tracked))
 }
 
-/// The chunk's content as `world` holds it, cell index `x + 8y + 64z` from the
-/// origin, which is the order the store's entry read emits materials in. A
-/// store that keeps one entry per Micro-chunk copies its mask and compacted
-/// materials straight out; a store with no entry shape probes every cell.
-pub(in crate::world) fn compile_chunk(world: &World, origin: IVec3) -> MicroChunkSnapshot {
-    if let Some(entry) = world.chunk_entry(origin) {
-        return MicroChunkSnapshot {
-            global_coords: origin,
-            chunk: micro::owned_chunk(origin, *entry.mask, entry.materials.to_vec()),
-        };
+pub(crate) fn projected_count(world: &World, edits: &[VoxelEdit]) -> usize {
+    let mut projected = world.voxel_count();
+    let mut masks: FxHashMap<IVec3, [u8; MICRO_BYTES]> = FxHashMap::default();
+
+    for edit in edits {
+        let origin = grid_origin(edit.position, MICRO_CHUNK_LENGTH);
+        let cell = micro::mask_index(edit.position - origin);
+        let mask = masks.entry(origin).or_insert_with(|| {
+            world
+                .chunk_entry(origin)
+                .map_or([0; MICRO_BYTES], |chunk| *chunk.mask())
+        });
+
+        micro::set_cell(mask, cell, matches!(edit.change, VoxelChange::Set(_)));
     }
 
-    probe_chunk(world, origin)
-}
+    for (origin, mask) in &masks {
+        let before = world
+            .chunk_entry(*origin)
+            .map_or(0, |chunk| chunk.materials().len());
 
-/// The compile for a store with no Micro-chunk entry: 512 `get_voxel` probes,
-/// one per cell, assembling the mask and the materials in cell order.
-pub(in crate::world) fn probe_chunk(world: &World, origin: IVec3) -> MicroChunkSnapshot {
-    let mut mask = [0u8; MICRO_BYTES];
-    let mut materials = Vec::new();
-
-    for index in 0..MICRO_CELLS {
-        let Some(material) = world.get_voxel(&origin.saturating_add(micro::cell_offset(index)))
-        else {
-            continue;
-        };
-
-        micro::set_cell(&mut mask, index, true);
-
-        materials.push(material);
+        projected = projected - before + micro::occupied_count(mask);
     }
 
-    MicroChunkSnapshot {
-        global_coords: origin,
-        chunk: micro::owned_chunk(origin, mask, materials),
-    }
+    projected
 }
 
 #[cfg(test)]
@@ -525,8 +235,8 @@ mod tests {
     };
 
     use super::{
-        EditError, EditReason, MICRO_BYTES, MICRO_CELLS, MicroChunkEdit, VoxelChange, VoxelEdit,
-        edit_world, projected_count,
+        EditError, MICRO_BYTES, MICRO_CELLS, MicroChunkEdit, VoxelChange, VoxelEdit, edit_world,
+        projected_count,
     };
 
     const CHUNK: i32 = MICRO_CHUNK_LENGTH as i32;
@@ -546,7 +256,6 @@ mod tests {
         }
     }
 
-    /// One occupied cell at the origin, in the given material.
     fn cell(origin: IVec3, material: u8) -> MicroChunkSnapshot {
         let mut mask = [0u8; MICRO_BYTES];
         mask[0] = 1;
@@ -557,8 +266,6 @@ mod tests {
         }
     }
 
-    /// Rebuilds the snapshot from the world, in ascending material order, and
-    /// requires it to equal what the snapshot holds.
     fn assert_self_consistent(world: &World, snapshot: &MicroChunkSnapshot) {
         let mut mask = [0u8; MICRO_BYTES];
         let mut materials = Vec::new();
@@ -595,7 +302,6 @@ mod tests {
         );
     }
 
-    /// The chunk's compiled snapshot next to the one the emitter produces.
     fn compiled_against_emitted(
         world: &World,
         batch: &super::Batch,
@@ -615,8 +321,6 @@ mod tests {
         Some((compiled, emitted))
     }
 
-    /// Whether the compiled chunk is what the emitter holds for it. An empty
-    /// chunk with no emitted snapshot counts as a match: that is a removal.
     fn matches_emit(compiled: &MicroChunkSnapshot, emitted: Option<&MicroChunkSnapshot>) -> bool {
         match emitted {
             Some(emitted) => compiled == emitted,
@@ -738,7 +442,6 @@ mod tests {
         let tracked: TrackedCoords = [IVec3::ZERO].into_iter().collect();
         let before = emit_snapshots(&world).unwrap();
 
-        // the tracked set is borrowed, so a rejection cannot change it
         let error: EditError =
             edit_world(&mut world, &[set(1, 0, 0, 8), set(2048, 0, 0, 8)], &tracked).unwrap_err();
 
@@ -780,7 +483,6 @@ mod tests {
             "the emission is unchanged"
         );
 
-        // tracked is only borrowed, so a refusal cannot change it
         assert_eq!(tracked, [IVec3::ZERO].into_iter().collect());
     }
 
@@ -840,18 +542,6 @@ mod tests {
         );
         assert!(world.get_voxel(&IVec3::new(2, 0, 0)).is_none());
         assert_eq!(batch.tracked, [IVec3::ZERO].into_iter().collect());
-    }
-
-    #[test]
-    fn the_offending_position_is_named_in_the_error() {
-        // the region arm is unreachable through `apply` while the voxel lattice
-        // is the tighter bound, so the wording is checked on the error itself
-        let error = EditError::rejected(IVec3::new(-1, 2, -3), EditReason::RegionOutsideLattice);
-
-        assert_eq!(
-            error.to_string(),
-            "the region holding voxel [-1, 2, -3] is outside the lattice"
-        );
     }
 
     #[test]
@@ -953,8 +643,6 @@ mod tests {
             .collect()
     }
 
-    /// Cluster origins well inside the lattice, so every cell of every chunk is
-    /// a legal edit position.
     fn chunk_origins(rng: &mut Rng, world: &World) -> Vec<IVec3> {
         let mut chunks: Vec<IVec3> = world
             .iter_voxels()
@@ -980,8 +668,6 @@ mod tests {
         chunks
     }
 
-    /// Micro-chunk origins spread across the lattice, so a batch touches many
-    /// distinct Regions rather than the few a loaded asset sits in.
     fn scattered_origins(rng: &mut Rng) -> Vec<IVec3> {
         (0..8)
             .map(|_| {
@@ -994,8 +680,6 @@ mod tests {
             .collect()
     }
 
-    /// One to four edits per pick at the same cell, so positions repeat and
-    /// both flip orders occur, plus the two orders pinned explicitly.
     fn repeated_edits(rng: &mut Rng, origins: &[IVec3]) -> Vec<VoxelEdit> {
         let mut edits = Vec::new();
 
@@ -1078,8 +762,6 @@ mod tests {
         format!("seed {seed:#x} case {case} (scattered: {scattered})")
     }
 
-    /// The projected count equals the count the batch leaves in the World, over
-    /// randomized mixed batches with repeats, scattered and clustered.
     #[test]
     fn randomized_projections_match_the_applied_count() {
         let seed = 0x0C02_9A0F;
@@ -1106,9 +788,6 @@ mod tests {
         }
     }
 
-    /// A batch that projects past the cell budget is refused before it applies:
-    /// the world, the tracked set, and the emission survive untouched, and the
-    /// refusal names the projected count.
     #[test]
     fn randomized_over_budget_batches_are_refused_whole() {
         let seed = 0x0C03_B0B0;
@@ -1180,8 +859,6 @@ mod tests {
             let edits = random_edits(&mut rng, &chunks);
             let context = format!("case {case}");
 
-            // Some tracked chunks the edits never touch, so the set has to
-            // survive a batch as well as follow one.
             let tracked: TrackedCoords = chunks
                 .iter()
                 .copied()
@@ -1288,9 +965,6 @@ mod tests {
         );
     }
 
-    /// A random payload as the cells it occupies, in ascending cell-index order,
-    /// with the material each of those cells holds. It is the round trip's
-    /// expected value, taken before any command reaches the World.
     fn random_cells(rng: &mut Rng) -> Vec<(usize, u8)> {
         let mut cells: Vec<(usize, u8)> = Vec::new();
 
@@ -1332,10 +1006,6 @@ mod tests {
         IVec3::new(axis(rng), axis(rng), axis(rng))
     }
 
-    /// A random Micro-chunk commanded into an empty World, written through the
-    /// store, then emitted: the store's entry and the Snapshot agree with the
-    /// cells the command was built from. Those cells are the expected values, so
-    /// the test cannot pass by reading back what the code built.
     #[test]
     fn a_commanded_chunk_round_trips_through_the_store_and_the_emitter() {
         let seed = 0x00D0_11D1;
@@ -1368,8 +1038,12 @@ mod tests {
                 .chunk_entry(origin)
                 .unwrap_or_else(|| panic!("{context}: the store holds the chunk"));
 
-            assert_eq!(entry.mask, &mask, "{context}: the store's mask");
-            assert_eq!(entry.materials, materials, "{context}: the store's order");
+            assert_eq!(entry.mask(), &mask, "{context}: the store's mask");
+            assert_eq!(
+                entry.materials(),
+                materials.as_slice(),
+                "{context}: the store's order"
+            );
 
             let snapshot = emit_snapshots(&world)
                 .unwrap_or_else(|error| panic!("{context}: the world emits: {error}"))

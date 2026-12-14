@@ -1,9 +1,8 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use anyhow::bail;
 use tracing::warn;
 
-#[must_use]
 pub fn get_palette(data: &dot_vox::DotVoxData) -> [glam::Vec4; 256] {
     let mut array = [glam::Vec4::ZERO; 256];
 
@@ -19,65 +18,54 @@ pub fn get_palette(data: &dot_vox::DotVoxData) -> [glam::Vec4; 256] {
     array
 }
 
-/// # Errors
-///
-/// Returns an error when `MATL` contains duplicate material IDs or the world
-/// carries a non-default `IMAP` map.
 pub fn get_effective_palette(data: &dot_vox::DotVoxData) -> anyhow::Result<[glam::Vec4; 256]> {
     if data.index_map != dot_vox::DEFAULT_INDEX_MAP {
         bail!("non-default IMAP is unsupported");
     }
 
     let mut palette = get_palette(data);
-    let used_ids = used_material_ids(data);
+    let mut used_ids = [false; 256];
+
+    for voxel in data.models.iter().flat_map(|model| &model.voxels) {
+        let id = usize::from(voxel.i) + 1;
+
+        used_ids[id.min(used_ids.len() - 1)] |= id < used_ids.len();
+    }
+
     let mut seen_ids = HashSet::new();
-    let mut usable_alphas = HashMap::new();
-    let mut invalid_alpha = 0usize;
-    let mut unsupported_properties = 0usize;
+    let mut usable_alphas = [None; 256];
+    let mut warnings = 0usize;
 
     for material in &data.materials {
-        if !seen_ids.insert(material.id) {
-            bail!("duplicate MATL id {}", material.id);
+        seen_ids
+            .insert(material.id)
+            .then_some(())
+            .ok_or_else(|| anyhow::anyhow!("duplicate MATL id {}", material.id))?;
+
+        if material.id == 0 || material.id >= 256 {
+            continue;
         }
 
-        let Some(slot) = supported_palette_slot(material.id) else {
-            continue;
-        };
+        let slot = material.id as usize - 1;
 
-        let alpha = material_alpha(
-            material,
-            used_ids.contains(&material.id),
-            &mut invalid_alpha,
-            &mut unsupported_properties,
-        );
+        let alpha = material_alpha(material, used_ids[material.id as usize], &mut warnings);
 
         if let Some(alpha) = alpha {
-            usable_alphas.insert(material.id, alpha);
+            usable_alphas[material.id as usize] = Some(alpha);
+            palette[slot].w *= alpha;
+        }
+    }
 
-            if let Some(color) = palette.get_mut(slot) {
-                color.w *= alpha;
+    if !data.materials.is_empty() {
+        for id in 1..256usize {
+            if used_ids[id] && (!seen_ids.contains(&(id as u32)) || usable_alphas[id].is_none()) {
+                warnings += 1;
             }
         }
     }
 
-    let (missing_materials, fallback_materials) = if data.materials.is_empty() {
-        (0, 0)
-    } else {
-        material_fallback_counts(&used_ids, &seen_ids, &usable_alphas)
-    };
-
-    let warning_count = invalid_alpha
-        .saturating_add(unsupported_properties)
-        .saturating_add(missing_materials)
-        .saturating_add(fallback_materials);
-    if warning_count > 0 {
-        warn!(
-            invalid_alpha,
-            unsupported_properties,
-            missing_materials,
-            fallback_materials,
-            "atlas_rt: MATL alpha fell back to the palette"
-        );
+    if warnings > 0 {
+        warn!(warnings, "atlas_rt: MATL alpha fell back to the palette");
     }
 
     Ok(palette)
@@ -86,12 +74,15 @@ pub fn get_effective_palette(data: &dot_vox::DotVoxData) -> anyhow::Result<[glam
 fn material_alpha(
     material: &dot_vox::Material,
     is_referenced: bool,
-    invalid_alpha: &mut usize,
-    unsupported_properties: &mut usize,
+    warnings: &mut usize,
 ) -> Option<f32> {
     let Some(value) = material.properties.get("_alpha") else {
-        if is_referenced && has_unsupported_properties(&material.properties) {
-            *unsupported_properties = unsupported_properties.saturating_add(1);
+        if is_referenced
+            && ["_trans", "_ior", "_d", "_att"]
+                .iter()
+                .any(|key| material.properties.contains_key(*key))
+        {
+            *warnings += 1;
         }
 
         return None;
@@ -101,60 +92,12 @@ fn material_alpha(
         Ok(value) if value.is_finite() && (0.0..=1.0).contains(&value) => Some(value),
         _ => {
             if is_referenced {
-                *invalid_alpha = invalid_alpha.saturating_add(1);
+                *warnings += 1;
             }
 
             None
         }
     }
-}
-
-fn supported_palette_slot(id: u32) -> Option<usize> {
-    if id == 0 || id >= 256 {
-        return None;
-    }
-
-    usize::try_from(id.saturating_sub(1)).ok()
-}
-
-fn has_unsupported_properties(properties: &dot_vox::Dict) -> bool {
-    ["_trans", "_ior", "_d", "_att"]
-        .iter()
-        .any(|key| properties.contains_key(*key))
-}
-
-fn material_fallback_counts(
-    used_ids: &HashSet<u32>,
-    seen_ids: &HashSet<u32>,
-    usable_alphas: &HashMap<u32, f32>,
-) -> (usize, usize) {
-    let mut missing: usize = 0;
-    let mut fallback: usize = 0;
-
-    for id in used_ids {
-        if !seen_ids.contains(id) {
-            missing = missing.saturating_add(1);
-        } else if !usable_alphas.contains_key(id) {
-            fallback = fallback.saturating_add(1);
-        }
-    }
-
-    (missing, fallback)
-}
-
-fn used_material_ids(data: &dot_vox::DotVoxData) -> HashSet<u32> {
-    data.models
-        .iter()
-        .flat_map(|model| model.voxels.iter())
-        .filter_map(|voxel| {
-            let slot = u32::from(voxel.i);
-            if slot >= 255 {
-                return None;
-            }
-
-            slot.checked_add(1)
-        })
-        .collect()
 }
 
 #[cfg(test)]

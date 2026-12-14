@@ -1,13 +1,5 @@
-use std::fmt::{self, Formatter};
 use std::time::Duration;
 
-/// A second in nanoseconds. The tick period truncates to whole nanoseconds,
-/// so a rate above this one has no period.
-const NANOS_PER_SECOND: u64 = 1_000_000_000;
-
-/// The controller's immutable dimensions and motion values in voxel units. The
-/// sim copies one profile and it survives every Activation, so a different
-/// profile means a new sim.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PlayerProfile {
     pub width: f32,
@@ -39,8 +31,6 @@ impl Default for PlayerProfile {
     }
 }
 
-/// A configuration value the validated constructor refused, named for the
-/// field and the rule it broke.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProfileError {
     NotFinite(&'static str),
@@ -51,8 +41,8 @@ pub enum ProfileError {
     OutOfRange(&'static str),
 }
 
-impl fmt::Display for ProfileError {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+impl std::fmt::Display for ProfileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NotFinite(field) => write!(f, "{field} must be a finite number"),
             Self::NotPositive(field) => write!(f, "{field} must be positive"),
@@ -67,13 +57,6 @@ impl fmt::Display for ProfileError {
 }
 
 impl PlayerProfile {
-    /// Validates raw configuration: linear values in voxel units,
-    /// `jump_buffer` in seconds, and `tick_rate` in Hz.
-    ///
-    /// # Errors
-    ///
-    /// Returns the first value that fails its check, named by field, rather
-    /// than clamping it into range.
     pub fn new(
         width: f32,
         depth: f32,
@@ -86,24 +69,24 @@ impl PlayerProfile {
         jump_buffer: f32,
         tick_rate: f32,
     ) -> Result<Self, ProfileError> {
-        let width = positive("width", width)?;
-        let depth = positive("depth", depth)?;
-        let body_height = positive("body_height", body_height)?;
-        let eye_offset = inside_body("eye_offset", eye_offset, body_height)?;
-        let move_speed = positive("move_speed", move_speed)?;
-        let gravity = positive("gravity", gravity)?;
-        let jump_velocity = nonnegative("jump_velocity", jump_velocity)?;
-        let step_height = whole("step_height", nonnegative("step_height", step_height)?)?;
-        let jump_buffer = nonnegative("jump_buffer", jump_buffer)?;
-        let tick_rate = whole("tick_rate", positive("tick_rate", tick_rate)?)?;
+        let width = check("width", width, Rule::Positive)?;
+        let depth = check("depth", depth, Rule::Positive)?;
+        let body_height = check("body_height", body_height, Rule::Positive)?;
+        let eye_offset = check("eye_offset", eye_offset, Rule::EyeOffset(body_height))?;
+        let move_speed = check("move_speed", move_speed, Rule::Positive)?;
+        let gravity = check("gravity", gravity, Rule::Positive)?;
+        let jump_velocity = check("jump_velocity", jump_velocity, Rule::NonNegative)?;
+        let step_height = check("step_height", step_height, Rule::NonNegativeWhole)?;
+        let jump_buffer = check("jump_buffer", jump_buffer, Rule::NonNegative)?;
+        let tick_rate = check("tick_rate", tick_rate, Rule::PositiveWhole)?;
 
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // whole and nonnegative
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let step_height = u32::try_from(step_height as u64)
             .map_err(|_| ProfileError::OutOfRange("step_height"))?;
         let jump_buffer = Duration::try_from_secs_f32(jump_buffer)
             .map_err(|_| ProfileError::OutOfRange("jump_buffer"))?;
 
-        if tick_rate > NANOS_PER_SECOND as f32 {
+        if tick_rate > 1_000_000_000 as f32 {
             return Err(ProfileError::OutOfRange("tick_rate"));
         }
 
@@ -124,67 +107,49 @@ impl PlayerProfile {
         })
     }
 
-    /// One fixed tick at `tick_rate`, truncated to whole nanoseconds.
-    ///
-    /// # Panics
-    ///
-    /// Panics when `tick_rate` is zero, which the validated constructor
-    /// rejects.
     #[must_use]
     pub fn tick_period(&self) -> Duration {
         assert!(self.tick_rate > 0, "a tick rate of zero has no period");
 
-        Duration::from_nanos(
-            NANOS_PER_SECOND
-                .checked_div(u64::from(self.tick_rate))
-                .unwrap_or(0),
-        )
+        Duration::from_nanos(1_000_000_000 / u64::from(self.tick_rate))
     }
 }
 
-fn finite(field: &'static str, value: f32) -> Result<f32, ProfileError> {
-    value
-        .is_finite()
-        .then_some(value)
-        .ok_or(ProfileError::NotFinite(field))
+enum Rule {
+    Positive,
+    NonNegative,
+    PositiveWhole,
+    NonNegativeWhole,
+    EyeOffset(f32),
 }
 
-fn positive(field: &'static str, value: f32) -> Result<f32, ProfileError> {
-    let value = finite(field, value)?;
+fn check(field: &'static str, value: f32, rule: Rule) -> Result<f32, ProfileError> {
+    if !value.is_finite() {
+        return Err(ProfileError::NotFinite(field));
+    }
 
-    (value > 0.0)
-        .then_some(value)
-        .ok_or(ProfileError::NotPositive(field))
-}
-
-fn nonnegative(field: &'static str, value: f32) -> Result<f32, ProfileError> {
-    let value = finite(field, value)?;
-
-    (value >= 0.0)
-        .then_some(value)
-        .ok_or(ProfileError::Negative(field))
-}
-
-fn inside_body(field: &'static str, value: f32, body_height: f32) -> Result<f32, ProfileError> {
-    let value = finite(field, value)?;
-
-    (0.0..=body_height)
-        .contains(&value)
-        .then_some(value)
-        .ok_or(ProfileError::EyeOffsetOutsideBody)
-}
-
-fn whole(field: &'static str, value: f32) -> Result<f32, ProfileError> {
-    (value.fract() == 0.0)
-        .then_some(value)
-        .ok_or(ProfileError::Fractional(field))
+    match rule {
+        Rule::Positive if value <= 0.0 => Err(ProfileError::NotPositive(field)),
+        Rule::NonNegative if value < 0.0 => Err(ProfileError::Negative(field)),
+        Rule::PositiveWhole if value <= 0.0 => Err(ProfileError::NotPositive(field)),
+        Rule::PositiveWhole if value.fract() != 0.0 => Err(ProfileError::Fractional(field)),
+        Rule::NonNegativeWhole if value < 0.0 => Err(ProfileError::Negative(field)),
+        Rule::NonNegativeWhole if value.fract() != 0.0 => Err(ProfileError::Fractional(field)),
+        Rule::EyeOffset(body) if !(0.0..=body).contains(&value) => {
+            Err(ProfileError::EyeOffsetOutsideBody)
+        }
+        Rule::Positive
+        | Rule::NonNegative
+        | Rule::PositiveWhole
+        | Rule::NonNegativeWhole
+        | Rule::EyeOffset(_) => Ok(value),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The default configuration as raw values, so a test can break one.
     #[derive(Clone, Copy, Debug)]
     struct Values {
         width: f32,

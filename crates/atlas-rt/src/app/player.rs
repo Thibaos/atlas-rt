@@ -1,13 +1,12 @@
 use core::f32;
 use std::{
     f64::consts::{FRAC_PI_2, TAU},
-    ops::{Add, Mul, Sub},
     time::Duration,
 };
 
 use glam::{Mat4, Quat, Vec3, vec3};
 
-use crate::app::input::{Input, InputKey};
+use crate::app::input::Input;
 
 pub struct PlayerController {
     pub speed: f32,
@@ -16,9 +15,6 @@ pub struct PlayerController {
 
     yaw: f64,
     pitch: f64,
-
-    view: Mat4,
-    needs_view_update: bool,
 }
 
 impl Default for PlayerController {
@@ -31,8 +27,6 @@ impl Default for PlayerController {
             translation,
             yaw: 0.0,
             pitch: 0.0,
-            view: Mat4::IDENTITY,
-            needs_view_update: true,
         }
     }
 }
@@ -41,12 +35,12 @@ impl PlayerController {
     const MAX_PITCH: f64 = FRAC_PI_2 - 0.01;
     const MIN_PITCH: f64 = -Self::MAX_PITCH;
 
-    pub fn view(&mut self) -> Mat4 {
-        if self.needs_view_update {
-            self.compute_view();
-        }
+    pub fn view(&self) -> Mat4 {
+        let rot = Quat::from_rotation_y(self.yaw as f32) * Quat::from_rotation_x(self.pitch as f32);
+        let forward = rot * Vec3::NEG_Z;
+        let up = rot * Vec3::Y;
 
-        self.view
+        glam::camera::lh::view::look_at_mat4(self.translation, self.translation + forward, up)
     }
 
     pub fn fly_movement(&mut self, delta_time: Duration, input: &Input) {
@@ -61,42 +55,20 @@ impl PlayerController {
         let forward = vec3(absolute_forward.x, 0.0, absolute_forward.z).normalize();
         let right = view_inverse.transform_vector3(-Vec3::X);
 
-        let mut velocity = glam::Vec3::ZERO;
+        let axes = input.axes();
+        let velocity =
+            (forward * axes.forward - right * axes.strafe + Vec3::Y * axes.up).normalize_or_zero();
 
-        if input.down.contains(&InputKey::Forward) {
-            velocity = velocity.add(forward);
-        } else if input.down.contains(&InputKey::Backward) {
-            velocity = velocity.sub(forward);
-        }
-        if input.down.contains(&InputKey::Left) {
-            velocity = velocity.add(right);
-        } else if input.down.contains(&InputKey::Right) {
-            velocity = velocity.sub(right);
-        }
-        if input.down.contains(&InputKey::Up) {
-            velocity = velocity.add(glam::Vec3::Y);
-        } else if input.down.contains(&InputKey::Down) {
-            velocity = velocity.sub(glam::Vec3::Y);
-        }
-
-        velocity = velocity.normalize_or_zero();
-
-        self.translation = self
-            .translation
-            .add(velocity.mul(delta_time.as_secs_f32()).mul(self.speed));
-
-        self.needs_view_update = true;
+        self.translation += velocity * delta_time.as_secs_f32() * self.speed;
     }
 
     pub fn rotate(&mut self, delta: (f64, f64)) {
-        self.yaw = self.yaw.add(delta.0.mul(self.sensitivity));
-        self.pitch = self.pitch.sub(delta.1.mul(self.sensitivity));
+        self.yaw += delta.0 * self.sensitivity;
+        self.pitch -= delta.1 * self.sensitivity;
 
         self.yaw = self.yaw.rem_euclid(TAU);
 
         self.pitch = self.pitch.clamp(Self::MIN_PITCH, Self::MAX_PITCH);
-
-        self.needs_view_update = true;
     }
 
     #[allow(clippy::cast_possible_truncation)]
@@ -105,37 +77,15 @@ impl PlayerController {
         self.yaw as f32
     }
 
-    /// Puts the view on the reported feet plus the profile's eye offset,
-    /// leaving yaw and pitch as the host turned them.
     pub fn place_eye(&mut self, feet: Vec3, eye_offset: f32) {
-        self.translation = feet.add(Vec3::Y.mul(eye_offset));
-        self.needs_view_update = true;
-    }
-
-    #[allow(clippy::cast_possible_truncation)]
-    fn orientation(&self) -> Quat {
-        let yaw_q = Quat::from_rotation_y(self.yaw as f32);
-        let pitch_q = Quat::from_rotation_x(self.pitch as f32);
-
-        yaw_q.mul(pitch_q)
-    }
-
-    fn compute_view(&mut self) {
-        let rot = self.orientation();
-        let forward = rot.mul_vec3(Vec3::NEG_Z);
-        let up = rot.mul_vec3(Vec3::Y);
-
-        self.view = glam::camera::lh::view::look_at_mat4(
-            self.translation,
-            self.translation.add(forward),
-            up,
-        );
+        self.translation = feet + Vec3::Y * eye_offset;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::input::InputKey;
 
     fn input_with(down: &[InputKey]) -> Input {
         let mut input = Input::default();
@@ -156,7 +106,7 @@ mod tests {
 
         assert_eq!(
             player.translation,
-            base_translation.add(Vec3::new(0.0, 0.0, -64.0))
+            base_translation + Vec3::new(0.0, 0.0, -64.0)
         );
     }
 
@@ -196,7 +146,7 @@ mod tests {
         let eye = player.view().inverse().transform_point3(Vec3::ZERO);
 
         assert!(
-            (eye - feet.add(Vec3::Y * 1.62)).length() < 1.0e-6,
+            (eye - (feet + Vec3::Y * 1.62)).length() < 1.0e-6,
             "the view origin sits on feet plus the eye offset: {eye:?}"
         );
     }

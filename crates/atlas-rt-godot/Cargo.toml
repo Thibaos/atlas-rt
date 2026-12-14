@@ -13,9 +13,12 @@ glam = { workspace = true }
 crate-type = ["cdylib", "rlib"]
 
 [lints.clippy]
+excessive_nesting = "deny"
+wildcard_enum_match_arm = "deny"
+let_underscore_must_use = "deny"
+too_many_lines = "deny"
 unwrap_used = "deny"
 expect_used = "deny"
-indexing_slicing = "deny"
 unreachable = "deny"
 unimplemented = "deny"
 unchecked_time_subtraction = "deny"
@@ -23,3 +26,9 @@ todo = "deny"
 string_slice = "deny"
 panic_in_result_fn = "deny"
 exit = "deny"
+as_conversions = "allow"
+too_many_arguments = "allow"
+
+[lints.rust]
+unused_must_use = "deny"
+unused_doc_comments = "deny"

@@ -1,70 +1,26 @@
-//! Turns Generation params into a World.
-//!
-//! The generator fills one Micro-chunk at a time on one thread. The World it
-//! builds is the single source of truth: the emit step derives the Snapshots
-//! from it, and the Palette and Physical material table come from the
-//! Vocabulary.
-//!
-//! The ground is a quantized height field: one surface level per column, a pure
-//! function of the Seed and the column, so no column depends on another. The
-//! noise behind it is fixed-point gradient noise keyed by the Seed, the Terrain
-//! tag, the octave index and the corner, so no floating point enters.
-
 use glam::IVec3;
 
 use super::{
     World,
-    grid::{LATTICE_EXTENT, LATTICE_HALF_EXTENT, MICRO_CHUNK_LENGTH},
-    load::progress::{Progress, Stage},
+    grid::{LATTICE_EXTENT, LATTICE_HALF_EXTENT, MICRO_CHUNK_LENGTH, chunks_across},
+    load::progress::Progress,
     material::{PhysicalMaterialTable, Rule},
-    micro::{self, MICRO_BYTES, MicroChunkRef},
-    vocabulary::{Feature, Material, Vocabulary},
+    micro::{self, MicroChunk},
+    vocabulary::Material,
 };
 
-/// The surface range's lower edge. A column's surface never dips below this, so
-/// every filled column has solid ground under it.
 const SURFACE_FLOOR: i32 = -32;
-
-/// The surface range's upper edge.
 const SURFACE_CEILING: i32 = 32;
-
-/// The level the spawn and camera conventions call ground. The surface straddles
-/// it, so generated ground sits at ground level on average.
 const GROUND_LEVEL: i32 = 0;
-
-/// The lowest level the fill writes.
 const BEDROCK: i32 = -64;
-
-/// How deep the surface material reaches below a column's surface, in levels.
-const SURFACE_DEPTH: i32 = 1;
-
-/// How deep the soil layer reaches below the surface material, in levels.
 const SOIL_DEPTH: i32 = 4;
-
-/// How many octaves the height noise sums.
 const OCTAVES: u32 = 4;
-
-/// The first octave's lattice spacing in voxels.
 const BASE_SPACING: i32 = 512;
-
-/// The bit count of the fixed-point fraction. Every noise value is an integer
-/// count of `1 << FADE_BITS` per unit, and every shift of one is exact.
 const FADE_BITS: u32 = 16;
-
-/// One, in Q16.
 const ONE: i64 = 1 << FADE_BITS;
-
-/// `1/sqrt(2)` in Q16, rounded. It brings the diagonal gradients to the length
-/// of the axis ones, which an unscaled `{-1, 0, 1}` set does not.
 const DIAGONAL: i64 = 46_341;
-
-/// The levels one unit of gradient noise is worth. This is the scale that puts
-/// the surface's standard deviation near ten levels while the clamped share
-/// stays far below one percent; the ignored
-/// `the_surface_distribution_chooses_the_height_scale` measures it.
 const HEIGHT_SCALE: i64 = 25;
-
-/// The eight unit directions a lattice corner's gradient is drawn from, in Q16.
+const TERRAIN_TAG: u64 = 0x9E37_79B9_7F4A_7C15;
 const GRADIENTS: [[i64; 2]; 8] = [
     [ONE, 0],
     [-ONE, 0],
@@ -76,13 +32,8 @@ const GRADIENTS: [[i64; 2]; 8] = [
     [-DIAGONAL, -DIAGONAL],
 ];
 
-/// The bits of a corner hash that index [`GRADIENTS`]: one less than its length,
-/// which is a power of two.
 const GRADIENT_MASK: u64 = GRADIENTS.len() as u64 - 1;
 
-/// What a Generation is asked for: the integer that fixes the World and how far
-/// its ground extends, x by z, from the lattice's negative corner. The fill
-/// spans the full lattice depth.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GenerationParams {
     pub seed: u64,
@@ -90,13 +41,10 @@ pub struct GenerationParams {
 }
 
 impl GenerationParams {
-    #[must_use]
     pub const fn new(seed: u64, extent: IVec3) -> Self {
         Self { seed, extent }
     }
 
-    /// The full Lattice: one Generation parameter, the benchmark run.
-    #[must_use]
     pub const fn full_lattice(seed: u64) -> Self {
         Self {
             seed,
@@ -105,14 +53,6 @@ impl GenerationParams {
     }
 }
 
-impl Default for GenerationParams {
-    fn default() -> Self {
-        Self::full_lattice(0)
-    }
-}
-
-/// A finished Generation: the World, its Palette, and its Physical material
-/// table, plus the Falling granular cells it wrote.
 pub struct GeneratedWorld {
     pub world: World,
     pub palette: [glam::Vec4; 256],
@@ -120,12 +60,19 @@ pub struct GeneratedWorld {
     pub granular_cells: Vec<IVec3>,
 }
 
-/// Builds a World from `params`, filling Micro-chunk by Micro-chunk and
-/// reporting the Generate stage as it goes.
-///
-/// # Errors
-///
-/// Returns a reason when the extent has a negative component.
+impl GeneratedWorld {
+    pub(crate) fn finish(world: World, granular_cells: Vec<IVec3>, progress: &Progress) -> Self {
+        progress.end_generate();
+
+        Self {
+            world,
+            palette: Material::Bedrock.palette(),
+            materials: Material::Bedrock.materials(),
+            granular_cells,
+        }
+    }
+}
+
 pub fn generate(progress: &Progress, params: GenerationParams) -> Result<GeneratedWorld, String> {
     if params.extent.cmplt(IVec3::ZERO).any() {
         return Err(format!(
@@ -134,27 +81,14 @@ pub fn generate(progress: &Progress, params: GenerationParams) -> Result<Generat
         ));
     }
 
-    let mut world = World::empty();
+    let mut world = World::default();
     let mut granular_cells = Vec::new();
 
     fill(&mut world, progress, params, &mut granular_cells);
 
-    progress.end_stage(Stage::Generate);
-
-    let vocabulary = Vocabulary::new();
-
-    Ok(GeneratedWorld {
-        world,
-        palette: vocabulary.palette(),
-        materials: vocabulary.materials(),
-        granular_cells,
-    })
+    Ok(GeneratedWorld::finish(world, granular_cells, progress))
 }
 
-/// The terrain fill: every column in the extent is solid from Bedrock to
-/// its own surface level, with materials chosen by depth below that surface.
-/// Pure and column-independent: a column's surface is the Seed's gradient noise
-/// at that column, so no floating point enters and no column depends on another.
 fn fill(
     world: &mut World,
     progress: &Progress,
@@ -169,105 +103,36 @@ fn fill(
         return;
     }
 
-    let total = fillable_chunks(lower, upper);
+    let edge = MICRO_CHUNK_LENGTH as i32;
+    let total = chunks_across(upper.x - lower.x)
+        .saturating_mul(chunks_across(upper.z - lower.z))
+        .saturating_mul(((SURFACE_CEILING - BEDROCK) / edge + 1) as usize);
     let mut filled = 0usize;
-    let mut origin = lower;
 
-    while origin.z < upper.z {
-        origin.x = lower.x;
+    for z in (lower.z..upper.z).step_by(edge as usize) {
+        for x in (lower.x..upper.x).step_by(edge as usize) {
+            let origin = IVec3::new(x, 0, z);
+            let surfaces = column_surfaces(origin, params.seed);
 
-        while origin.x < upper.x {
-            filled = filled.saturating_add(write_column_of_micro_chunks(
-                world,
-                origin,
-                params.seed,
-                upper,
-                granular_cells,
-            ));
+            for y in (BEDROCK..=SURFACE_CEILING).step_by(edge as usize) {
+                if surfaces.iter().any(|surface| *surface >= y) {
+                    write_micro_chunk(
+                        world,
+                        IVec3::new(origin.x, y, origin.z),
+                        upper,
+                        &surfaces,
+                        granular_cells,
+                    );
+
+                    filled += 1;
+                }
+            }
+
             progress.count_generated(total, filled);
-
-            origin.x = origin.x.saturating_add(MICRO_CHUNK_LENGTH.cast_signed());
         }
-
-        origin.z = origin.z.saturating_add(MICRO_CHUNK_LENGTH.cast_signed());
     }
 }
 
-/// How many Micro-chunks the fill writes: one per chunk layer from Bedrock to
-/// the surface range's ceiling, over the extent's columns. A chunk layer is
-/// counted when any column of the extent reaches into it, so the count is an
-/// upper bound and the reported progress is never below the truth.
-fn fillable_chunks(lower: IVec3, upper: IVec3) -> usize {
-    let edge = MICRO_CHUNK_LENGTH.cast_signed();
-    let edge_span = edge.saturating_sub(1);
-    let columns_x = u32::try_from(
-        upper
-            .x
-            .saturating_sub(lower.x)
-            .saturating_add(edge_span)
-            .div_euclid(edge),
-    )
-    .unwrap_or(0);
-    let columns_z = u32::try_from(
-        upper
-            .z
-            .saturating_sub(lower.z)
-            .saturating_add(edge_span)
-            .div_euclid(edge),
-    )
-    .unwrap_or(0);
-    let mut layers = 0u32;
-    let mut y = BEDROCK;
-
-    while y <= SURFACE_CEILING {
-        layers = layers.saturating_add(1);
-        y = y.saturating_add(edge);
-    }
-
-    let columns = usize::try_from(columns_x.saturating_mul(columns_z)).unwrap_or(0);
-    let layers = usize::try_from(layers).unwrap_or(0);
-
-    columns.saturating_mul(layers)
-}
-
-/// Fills one column of Micro-chunks from Bedrock to the surface ceiling.
-///
-/// Returns how many chunks it wrote, so the caller can report progress. A
-/// chunk whose floor lies above the surface holds nothing and is skipped.
-fn write_column_of_micro_chunks(
-    world: &mut World,
-    mut origin: IVec3,
-    seed: u64,
-    upper: IVec3,
-    granular_cells: &mut Vec<IVec3>,
-) -> usize {
-    let mut written = 0usize;
-
-    origin.y = BEDROCK;
-
-    let surfaces = column_surfaces(origin, seed);
-
-    while origin.y <= SURFACE_CEILING {
-        if !chunk_floor_over_surface(&surfaces, origin.y) {
-            write_micro_chunk(world, origin, upper, &surfaces, granular_cells);
-
-            written = written.saturating_add(1);
-        }
-
-        origin.y = origin.y.saturating_add(MICRO_CHUNK_LENGTH.cast_signed());
-    }
-
-    written
-}
-
-/// Whether no column of the chunk reaches into it: the highest of the chunk's
-/// 8x8 surfaces lies below the chunk's floor, so the chunk holds nothing.
-fn chunk_floor_over_surface(surfaces: &[i32; 64], floor: i32) -> bool {
-    surfaces.iter().all(|surface| *surface < floor)
-}
-
-/// Fills one Micro-chunk: each column is solid from the chunk's floor up to its
-/// own surface, and the materials follow cell order.
 fn write_micro_chunk(
     world: &mut World,
     origin: IVec3,
@@ -275,114 +140,61 @@ fn write_micro_chunk(
     surfaces: &[i32; 64],
     granular_cells: &mut Vec<IVec3>,
 ) {
-    let mut mask = [0u8; MICRO_BYTES];
-    let mut materials: Vec<u8> = Vec::with_capacity(512);
+    let mut chunk = MicroChunk::empty();
 
     for index in 0..512usize {
         let offset = micro::cell_offset(index);
-        let position = origin.saturating_add(offset);
+        let position = origin + offset;
 
         if position.x >= upper.x || position.z >= upper.z {
             continue;
         }
 
-        let surface = surfaces
-            .get(column_slot(offset))
-            .copied()
-            .unwrap_or(SURFACE_FLOOR);
+        let surface = surfaces[(offset.x + offset.z * MICRO_CHUNK_LENGTH as i32) as usize];
 
-        if let Some(material) = fill_cell(position, surface) {
-            micro::set_cell(&mut mask, index, true);
+        if position.y > surface || position.y < BEDROCK {
+            continue;
+        }
 
-            materials.push(material.index());
-
-            if material.physical().rule == Rule::FallingGranular {
-                granular_cells.push(position);
+        let material = if position.y == BEDROCK {
+            Material::Bedrock
+        } else {
+            match surface - position.y {
+                0 if position.y < GROUND_LEVEL => Material::Sand,
+                0 => Material::Grass,
+                1..=SOIL_DEPTH if position.y < GROUND_LEVEL - SOIL_DEPTH => Material::Stone,
+                1..=SOIL_DEPTH => Material::Dirt,
+                _ => Material::Stone,
             }
+        };
+
+        chunk.set(index, material.index());
+
+        if material.physical().rule == Rule::FallingGranular {
+            granular_cells.push(position);
         }
     }
 
-    if let Err(error) = world.write_entry(origin, MicroChunkRef::new(&mask, &materials)) {
-        panic!("the generator wrote an invalid entry at {origin}: {error}");
-    }
+    world.write_chunk(origin, chunk);
 }
 
-/// The 8x8 column surfaces of a chunk, in the `lx + 8*lz` slot order
-/// [`column_slot`] reads, so a chunk runs the height function once per column
-/// instead of once per cell.
 fn column_surfaces(origin: IVec3, seed: u64) -> [i32; 64] {
-    let edge = MICRO_CHUNK_LENGTH.cast_signed();
-    let mut surfaces = [SURFACE_FLOOR; 64];
-
-    for lz in 0..edge {
-        for lx in 0..edge {
-            let slot = column_slot(IVec3::new(lx, 0, lz));
-
-            if let Some(entry) = surfaces.get_mut(slot) {
-                *entry = surface_level(
-                    seed,
-                    origin.x.saturating_add(lx),
-                    origin.z.saturating_add(lz),
-                );
-            }
-        }
-    }
-
-    surfaces
+    std::array::from_fn(|slot| {
+        surface_level(
+            seed,
+            origin.x + (slot % MICRO_CHUNK_LENGTH as usize) as i32,
+            origin.z + (slot / MICRO_CHUNK_LENGTH as usize) as i32,
+        )
+    })
 }
 
-/// The slot of a cell's column in a chunk's `column_surfaces`: `lx + 8*lz`.
-fn column_slot(offset: IVec3) -> usize {
-    usize::try_from(
-        offset
-            .x
-            .saturating_add(offset.z.saturating_mul(MICRO_CHUNK_LENGTH.cast_signed())),
-    )
-    .unwrap_or(0)
-}
-
-/// The material of one filled cell, or `None` above the column's surface. The
-/// material follows depth below that surface.
-const fn fill_cell(position: IVec3, surface: i32) -> Option<Material> {
-    if position.y > surface {
-        return None;
-    }
-
-    if position.y < BEDROCK {
-        return None;
-    }
-
-    if position.y == BEDROCK {
-        return Some(Material::Bedrock);
-    }
-
-    let depth = surface.saturating_sub(position.y);
-
-    if depth < SURFACE_DEPTH {
-        Some(surface_material(position))
-    } else if depth <= SOIL_DEPTH {
-        Some(soil_material(position))
-    } else {
-        Some(Material::Stone)
-    }
-}
-
-/// The level the ground reaches at one column, from `SURFACE_FLOOR` through
-/// `SURFACE_CEILING`. A pure function of the Seed and the column: four octaves
-/// of gradient noise, each one half as tall and twice as fine as the one before,
-/// summed and scaled to levels.
-///
-/// An octave's spacing is a power of two, so `div_euclid` is a plain arithmetic
-/// shift and `rem_euclid` is a mask, and the offset inside a cell stays positive.
-/// That matters for negative x and z, which fall in the cell below zero rather
-/// than wrapping into the one above it.
 fn surface_level(seed: u64, x: i32, z: i32) -> i32 {
-    let tag = Feature::Terrain.tag();
+    let tag = TERRAIN_TAG;
     let mut value = 0i64;
 
     for octave in 0..OCTAVES {
         let spacing = BASE_SPACING >> octave;
-        let offset_shift = FADE_BITS.saturating_sub(spacing.trailing_zeros());
+        let offset_shift = FADE_BITS - spacing.trailing_zeros();
         let cell_x = x.div_euclid(spacing);
         let cell_z = z.div_euclid(spacing);
         let fx = i64::from(x.rem_euclid(spacing)) << offset_shift;
@@ -390,19 +202,14 @@ fn surface_level(seed: u64, x: i32, z: i32) -> i32 {
 
         let corners = [
             (cell_x, cell_z, fx, fz),
-            (cell_x.saturating_add(1), cell_z, fx.saturating_sub(ONE), fz),
-            (cell_x, cell_z.saturating_add(1), fx, fz.saturating_sub(ONE)),
-            (
-                cell_x.saturating_add(1),
-                cell_z.saturating_add(1),
-                fx.saturating_sub(ONE),
-                fz.saturating_sub(ONE),
-            ),
+            (cell_x + 1, cell_z, fx - ONE, fz),
+            (cell_x, cell_z + 1, fx, fz - ONE),
+            (cell_x + 1, cell_z + 1, fx - ONE, fz - ONE),
         ];
         let [n00, n10, n01, n11] = corners.map(|(cx, cz, ox, oz)| {
             let [gx, gz] = gradient(seed, tag, octave, cx, cz);
 
-            dot(gx, gz, ox, oz)
+            gx.wrapping_mul(ox).wrapping_add(gz.wrapping_mul(oz)) >> FADE_BITS
         });
 
         let u = fade(fx);
@@ -412,17 +219,9 @@ fn surface_level(seed: u64, x: i32, z: i32) -> i32 {
         value = value.wrapping_add(octave_value >> octave);
     }
 
-    let level = i32::try_from(value.wrapping_mul(HEIGHT_SCALE) >> FADE_BITS).unwrap_or(0);
-
-    level.clamp(SURFACE_FLOOR, SURFACE_CEILING)
+    ((value.wrapping_mul(HEIGHT_SCALE) >> FADE_BITS) as i32).clamp(SURFACE_FLOOR, SURFACE_CEILING)
 }
 
-/// The gradient of one lattice corner in one octave, drawn from [`GRADIENTS`].
-///
-/// The corner's coordinates are hashed explicitly rather than reached by an
-/// offset from a neighbouring corner, so every column that reads the corner
-/// agrees on its gradient. Folding the octave index in decorrelates the octaves,
-/// which is why there is no per-octave offset table.
 fn gradient(seed: u64, tag: u64, octave: u32, cell_x: i32, cell_z: i32) -> [i64; 2] {
     let mut hash = seed;
 
@@ -435,19 +234,9 @@ fn gradient(seed: u64, tag: u64, octave: u32, cell_x: i32, cell_z: i32) -> [i64;
         hash = splitmix64(hash ^ value.wrapping_mul(0x9E37_79B9_7F4A_7C15));
     }
 
-    GRADIENTS
-        .get(usize::try_from(hash & GRADIENT_MASK).unwrap_or(0))
-        .copied()
-        .unwrap_or([0, 0])
+    GRADIENTS[(hash & GRADIENT_MASK) as usize]
 }
 
-/// The Q16 dot product of a gradient with a corner-relative offset.
-const fn dot(gx: i64, gz: i64, fx: i64, fz: i64) -> i64 {
-    gx.wrapping_mul(fx).wrapping_add(gz.wrapping_mul(fz)) >> FADE_BITS
-}
-
-/// `6t^5 - 15t^4 + 10t^3` in Q16: the curve that flattens the noise at a cell
-/// edge, so the noise's slope is continuous across it.
 const fn fade(t: i64) -> i64 {
     let t3 = t.wrapping_mul(t) >> FADE_BITS;
     let t4 = t3.wrapping_mul(t) >> FADE_BITS;
@@ -458,7 +247,6 @@ const fn fade(t: i64) -> i64 {
         .wrapping_add(10i64.wrapping_mul(t3))
 }
 
-/// `a` moved toward `b` by `w` in Q16, rounding half up.
 const fn lerp(a: i64, b: i64, w: i64) -> i64 {
     a.wrapping_add(
         b.wrapping_sub(a)
@@ -466,26 +254,6 @@ const fn lerp(a: i64, b: i64, w: i64) -> i64 {
             .wrapping_add(1i64 << (FADE_BITS - 1))
             >> FADE_BITS,
     )
-}
-
-/// The surface material of one column: sand on the low ground and grass on the
-/// higher ground, so the surface reads from above. Both differ from the soil
-/// below.
-const fn surface_material(position: IVec3) -> Material {
-    if position.y < GROUND_LEVEL {
-        Material::Sand
-    } else {
-        Material::Grass
-    }
-}
-
-/// The soil material under the surface: dirt just below, stone deeper down.
-const fn soil_material(position: IVec3) -> Material {
-    if position.y < GROUND_LEVEL.saturating_sub(SOIL_DEPTH) {
-        Material::Stone
-    } else {
-        Material::Dirt
-    }
 }
 
 const fn splitmix64(mut value: u64) -> u64 {
@@ -619,7 +387,7 @@ mod tests {
             "below the soil is stone"
         );
 
-        for depth in SURFACE_DEPTH..=SOIL_DEPTH {
+        for depth in 1..=SOIL_DEPTH {
             let material = world
                 .get_voxel(&IVec3::new(column.x, surface - depth, column.z))
                 .unwrap_or_else(|| panic!("depth {depth} is filled"));
@@ -658,15 +426,10 @@ mod tests {
         assert!(refused.is_err());
     }
 
-    /// The fill advances through the Generate span without reaching its end:
-    /// `fillable_chunks` counts every layer from Bedrock to the ceiling, and the
-    /// fill skips the layers above a chunk column's own surface, so it reports
-    /// 0.541 at this extent where white noise reported about 0.795. Only the
-    /// stage's own end reaches the endpoint.
     #[test]
     fn progress_advances_during_the_generate_stage() {
         let progress = Progress::generate_path();
-        let mut world = World::empty();
+        let mut world = World::default();
         let mut granular_cells = Vec::new();
 
         fill(
@@ -684,7 +447,7 @@ mod tests {
         );
         assert!(world.voxel_count() > 0, "the fill wrote a World");
 
-        progress.end_stage(Stage::Generate);
+        progress.end_generate();
 
         assert!(
             (progress.load() - 0.829).abs() < 1e-6,
@@ -704,11 +467,6 @@ mod tests {
         );
     }
 
-    /// The measurement behind [`HEIGHT_SCALE`]: the surface's distribution over a
-    /// 512-edge extent, printing the range, the standard deviation, the share
-    /// of columns clamped at each end, the mean adjacent step and the share of
-    /// columns whose surface is below ground level. It prints rather than
-    /// asserts, because it chooses a constant once.
     #[test]
     #[ignore = "measure: cargo test -p atlas-rt --release --lib the_surface_distribution -- --ignored --nocapture"]
     fn the_surface_distribution_chooses_the_height_scale() {

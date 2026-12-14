@@ -1,9 +1,9 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use glam::{IVec3, Vec4};
 
-use super::progress::{Progress, Stage};
+use super::progress::Progress;
 use crate::world::{
     World,
     diff::snapshot::{MicroChunkSnapshot, emit_snapshots_reporting},
@@ -15,58 +15,59 @@ use crate::world::{
     vox::open_bytes,
 };
 
-/// A world's bytes, read on the thread that supplies the World.
-pub trait WorldSource: Send {
-    fn name(&self) -> String;
-
-    /// # Errors
-    ///
-    /// Returns a reason the world could not be read.
-    fn read(&self) -> Result<Vec<u8>, String>;
-
-    /// The world file's real path, whose sibling `<path>_mat` holds its
-    /// Physical material override. `None` for a source with no path, which
-    /// reads as an absent override.
-    fn filesystem_path(&self) -> Option<PathBuf> {
-        None
-    }
+#[derive(Clone, Debug)]
+pub enum WorldSource {
+    File { path: PathBuf, name: String },
+    Bytes { name: String, bytes: Vec<u8> },
+    Unreadable { name: String, reason: String },
 }
 
-/// A world file on the filesystem, read on the thread that supplies the World.
-pub struct FileWorldSource {
-    path: PathBuf,
-    name: String,
-}
-
-impl FileWorldSource {
-    #[must_use]
-    pub fn new(path: impl Into<PathBuf>, name: impl Into<String>) -> Self {
-        Self {
+impl WorldSource {
+    pub fn file(path: impl Into<PathBuf>, name: impl Into<String>) -> Self {
+        Self::File {
             path: path.into(),
             name: name.into(),
         }
     }
+
+    pub fn bytes(name: impl Into<String>, bytes: Vec<u8>) -> Self {
+        Self::Bytes {
+            name: name.into(),
+            bytes,
+        }
+    }
+
+    pub fn unreadable(name: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self::Unreadable {
+            name: name.into(),
+            reason: reason.into(),
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        match self {
+            Self::File { name, .. } | Self::Bytes { name, .. } | Self::Unreadable { name, .. } => {
+                name
+            }
+        }
+    }
+
+    pub fn read(&self) -> Result<Vec<u8>, String> {
+        match self {
+            Self::File { path, .. } => std::fs::read(path).map_err(|error| error.to_string()),
+            Self::Bytes { bytes, .. } => Ok(bytes.clone()),
+            Self::Unreadable { reason, .. } => Err(reason.clone()),
+        }
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        match self {
+            Self::File { path, .. } => Some(path),
+            Self::Bytes { .. } | Self::Unreadable { .. } => None,
+        }
+    }
 }
 
-impl WorldSource for FileWorldSource {
-    fn name(&self) -> String {
-        self.name.clone()
-    }
-
-    fn read(&self) -> Result<Vec<u8>, String> {
-        std::fs::read(&self.path).map_err(|error| error.to_string())
-    }
-
-    fn filesystem_path(&self) -> Option<PathBuf> {
-        Some(self.path.clone())
-    }
-}
-
-/// A supplied World with the data that describes it.
-///
-/// A .vox load and a Generation both deliver this shape, so a host cannot tell
-/// the two supplies apart. A rain World adds the emitter that plants grains into
-/// it while the simulation runs.
 #[derive(Debug)]
 pub struct SuppliedWorld {
     pub world: World,
@@ -78,18 +79,8 @@ pub struct SuppliedWorld {
     pub clipped: usize,
 }
 
-/// Reads, parses and builds `source`, then emits the World's Snapshots.
-///
-/// A .vox load delivers no granular cell list, because activation scans the
-/// World for Falling granular cells instead.
-///
-/// # Errors
-///
-/// Returns an error naming the source when its bytes cannot be read or parsed,
-/// when its Palette cannot be built, when the World needs more than `budget`
-/// cells, or when its Snapshots cannot be emitted.
 pub fn load(
-    source: &dyn WorldSource,
+    source: &WorldSource,
     budget: usize,
     progress: &Progress,
 ) -> anyhow::Result<SuppliedWorld> {
@@ -99,24 +90,25 @@ pub fn load(
         .read()
         .map_err(|reason| anyhow::anyhow!("could not open {name}: {reason}"))?;
 
-    progress.end_stage(Stage::Read);
+    progress.end_read();
 
     let voxel_data = open_bytes(&bytes).with_context(|| format!("could not parse {name}"))?;
 
-    progress.end_stage(Stage::Parse);
+    progress.end_parse();
 
     let palette = get_effective_palette(&voxel_data)
         .with_context(|| format!("could not build palette for {name}"))?;
 
-    let materials = load_table(source.filesystem_path().as_deref());
+    let materials = load_table(source.path());
 
     let (world, clipped) = super::build::load(&voxel_data, budget).map_err(|refused| {
         anyhow::anyhow!("the world needs {refused} cells, above the cell budget of {budget}")
     })?;
 
-    progress.end_stage(Stage::Build);
+    progress.end_build();
 
-    let snapshots = emit(progress, &world, &name)?;
+    let snapshots = emit_snapshots_reporting(&world, Some(progress))
+        .with_context(|| format!("could not emit {name}"))?;
 
     Ok(SuppliedWorld {
         world,
@@ -129,49 +121,18 @@ pub fn load(
     })
 }
 
-/// Generates the World `params` asks for and emits its Snapshots.
-///
-/// A Generation places nothing outside the Lattice, so it clips nothing, and it
-/// delivers its precomputed granular cells, so activation does not scan for
-/// them. It never consults the cell budget.
-///
-/// # Errors
-///
-/// Returns the generator's own reason when the params are rejected, and an error
-/// naming the source when its Snapshots cannot be emitted.
 pub fn generate(params: GenerationParams, progress: &Progress) -> anyhow::Result<SuppliedWorld> {
     let built = generation::generate(progress, params).map_err(anyhow::Error::msg)?;
 
     assemble(progress, "the generated world", built)
 }
 
-/// Writes the sand ball and emits its Snapshots.
-///
-/// The ball is a fixed shape: it takes no Seed and no extent, it places nothing
-/// outside the Lattice, so it clips nothing, and it delivers its precomputed
-/// granular cells, so activation does not scan for them. It never consults the
-/// cell budget.
-///
-/// # Errors
-///
-/// Returns an error when its Snapshots cannot be emitted.
 pub fn sand_ball(progress: &Progress) -> anyhow::Result<SuppliedWorld> {
     let built = sand_ball::build(progress);
 
     assemble(progress, "the sand ball", built)
 }
 
-/// Writes the rain plate and its floor, emits their Snapshots, and pairs the
-/// World with the emitter its holes make.
-///
-/// The rain is a fixed scene: it takes no Seed and no extent, it places nothing
-/// outside the Lattice, so it clips nothing, and it delivers a precomputed
-/// granular cell list, empty because the scene holds no Sand until the
-/// simulation plants some. It never consults the cell budget.
-///
-/// # Errors
-///
-/// Returns an error when its Snapshots cannot be emitted.
 pub fn raining(progress: &Progress) -> anyhow::Result<SuppliedWorld> {
     let (built, emitter) = rain::build(progress);
     let mut supplied = assemble(progress, "the raining world", built)?;
@@ -181,16 +142,6 @@ pub fn raining(progress: &Progress) -> anyhow::Result<SuppliedWorld> {
     Ok(supplied)
 }
 
-/// Assembles a supplied World from a built one: ends the Build stage, emits the
-/// Snapshots, and pairs the World with its Palette, materials and precomputed
-/// granular cells. A supplied World carries no emitter unless the caller adds
-/// one.
-///
-/// A built World places nothing outside the Lattice, so it clips nothing.
-///
-/// # Errors
-///
-/// Returns an error naming the World when its Snapshots cannot be emitted.
 fn assemble(
     progress: &Progress,
     name: &str,
@@ -203,9 +154,10 @@ fn assemble(
         granular_cells,
     } = built;
 
-    progress.end_stage(Stage::Build);
+    progress.end_build();
 
-    let snapshots = emit(progress, &world, name)?;
+    let snapshots = emit_snapshots_reporting(&world, Some(progress))
+        .with_context(|| format!("could not emit {name}"))?;
 
     Ok(SuppliedWorld {
         world,
@@ -218,18 +170,10 @@ fn assemble(
     })
 }
 
-/// Emits the World's Snapshots through the entry read, naming the source in the
-/// failure.
-fn emit(progress: &Progress, world: &World, name: &str) -> anyhow::Result<Vec<MicroChunkSnapshot>> {
-    emit_snapshots_reporting(world, Some(progress))
-        .with_context(|| format!("could not emit {name}"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// One voxel at the origin, in the engine's `.vox` dialect.
     fn one_voxel_world() -> Vec<u8> {
         fn chunk(id: [u8; 4], content: &[u8], children: &[u8]) -> Vec<u8> {
             let mut bytes = Vec::new();
@@ -262,23 +206,10 @@ mod tests {
         bytes
     }
 
-    /// A world's bytes, standing in for a file on disk.
-    struct Bytes(Vec<u8>);
-
-    impl WorldSource for Bytes {
-        fn name(&self) -> String {
-            String::from("in-memory world")
-        }
-
-        fn read(&self) -> Result<Vec<u8>, String> {
-            Ok(self.0.clone())
-        }
-    }
-
     #[test]
     fn a_load_past_the_cell_budget_is_refused() {
         let budget = crate::world::budget::set_cell_budget(0);
-        let source = Bytes(one_voxel_world());
+        let source = WorldSource::bytes("in-memory world", one_voxel_world());
         let error = load(
             &source,
             crate::world::budget::cell_budget(),

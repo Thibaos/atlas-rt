@@ -1,15 +1,11 @@
 use anyhow::{Context, anyhow, bail};
 
-/// # Errors
-///
-/// Returns an error if the file loading failed, the palette is too large, or
-/// the file contains an unsupported `IMAP` map.
 pub fn open_bytes(bytes: &[u8]) -> anyhow::Result<dot_vox::DotVoxData> {
     let data = dot_vox::load_bytes(bytes).map_err(|e| anyhow!(e))?;
 
-    if data.palette.len() > 256 {
-        bail!("palette length is greater than 256");
-    }
+    (data.palette.len() <= 256)
+        .then_some(())
+        .ok_or_else(|| anyhow!("palette length is greater than 256"))?;
 
     validate_imap(bytes)?;
 
@@ -20,109 +16,58 @@ struct ChunkSlice {
     kind: [u8; 4],
     content_start: usize,
     content_end: usize,
-    children_start: usize,
     end: usize,
 }
 
-fn read_u32(bytes: &[u8], offset: usize) -> anyhow::Result<u32> {
-    let end = offset
-        .checked_add(4)
-        .context("chunk size offset overflowed")?;
-    let slice = bytes
-        .get(offset..end)
-        .with_context(|| format!("chunk header ended at {end}"))?;
-    let value: [u8; 4] = slice
-        .try_into()
-        .map_err(|_| anyhow!("chunk size was not four bytes"))?;
-
-    Ok(u32::from_le_bytes(value))
-}
-
 fn chunk_at(bytes: &[u8], offset: usize) -> anyhow::Result<Option<ChunkSlice>> {
-    if offset == bytes.len() {
-        return Ok(None);
+    match offset.cmp(&bytes.len()) {
+        std::cmp::Ordering::Equal => return Ok(None),
+        std::cmp::Ordering::Greater => bail!("chunk offset {offset} is past the file"),
+        std::cmp::Ordering::Less => {}
     }
 
-    if offset > bytes.len() {
-        bail!("chunk offset {offset} is past the file");
-    }
-
-    let kind_end = offset
-        .checked_add(4)
-        .context("chunk id offset overflowed")?;
-    let content_size_offset = offset
-        .checked_add(4)
-        .context("chunk content size offset overflowed")?;
-    let children_size_offset = offset
-        .checked_add(8)
-        .context("chunk child size offset overflowed")?;
-    let header_end = offset
-        .checked_add(12)
-        .context("chunk header offset overflowed")?;
-
-    if header_end > bytes.len() {
-        bail!("chunk header ended at {header_end}");
-    }
-
-    let kind: [u8; 4] = bytes
-        .get(offset..kind_end)
-        .context("chunk id was missing")?
-        .try_into()
-        .map_err(|_| anyhow!("chunk id was not four bytes"))?;
-    let content_size = usize::try_from(read_u32(bytes, content_size_offset)?)
-        .context("chunk content size does not fit usize")?;
-    let children_size = usize::try_from(read_u32(bytes, children_size_offset)?)
-        .context("chunk child size does not fit usize")?;
-    let content_start = header_end;
+    let Some(header) = bytes.get(offset..offset + 12) else {
+        bail!("chunk header at {offset} is incomplete");
+    };
+    let kind = [header[0], header[1], header[2], header[3]];
+    let content_size = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
+    let children_size = u32::from_le_bytes([header[8], header[9], header[10], header[11]]) as usize;
+    let content_start = offset + 12;
     let content_end = content_start
         .checked_add(content_size)
         .context("chunk content end overflowed")?;
-    let children_start = content_end;
-    let end = children_start
+    let end = content_end
         .checked_add(children_size)
         .context("chunk end overflowed")?;
 
-    if end > bytes.len() {
-        bail!("chunk ended at {end}, past the file");
-    }
+    (end <= bytes.len())
+        .then_some(())
+        .ok_or_else(|| anyhow!("chunk ended at {end}, past the file"))?;
 
     Ok(Some(ChunkSlice {
         kind,
         content_start,
         content_end,
-        children_start,
         end,
     }))
 }
 
-fn chunk_kind(bytes: &[u8], offset: usize) -> Option<[u8; 4]> {
-    let end = offset.checked_add(4)?;
-    let kind = bytes.get(offset..end)?;
-
-    kind.try_into().ok()
-}
-
 fn validate_imap_chunk(bytes: &[u8], chunk: &ChunkSlice) -> anyhow::Result<()> {
-    if chunk.children_start != chunk.end {
-        bail!("IMAP must not contain child chunks");
-    }
+    (chunk.content_end == chunk.end)
+        .then_some(())
+        .ok_or_else(|| anyhow!("IMAP must not contain child chunks"))?;
 
-    let map_length = chunk
-        .content_end
-        .checked_sub(chunk.content_start)
-        .context("IMAP content bounds were invalid")?;
+    let map_length = chunk.content_end - chunk.content_start;
 
-    if map_length != dot_vox::DEFAULT_INDEX_MAP.len() {
-        bail!("IMAP length {map_length} is not 256");
-    }
+    (map_length == dot_vox::DEFAULT_INDEX_MAP.len())
+        .then_some(())
+        .ok_or_else(|| anyhow!("IMAP length {map_length} is not 256"))?;
 
-    let map = bytes
-        .get(chunk.content_start..chunk.content_end)
-        .context("IMAP content was missing")?;
+    let map = &bytes[chunk.content_start..chunk.content_end];
 
-    if map != dot_vox::DEFAULT_INDEX_MAP {
-        bail!("non-default IMAP is unsupported");
-    }
+    (map == dot_vox::DEFAULT_INDEX_MAP)
+        .then_some(())
+        .ok_or_else(|| anyhow!("non-default IMAP is unsupported"))?;
 
     Ok(())
 }
@@ -135,7 +80,7 @@ fn validate_child_chunks(bytes: &[u8], start: usize, end: usize) -> anyhow::Resu
             Ok(Some(chunk)) => chunk,
             Ok(None) => return Ok(()),
             Err(error) => {
-                if chunk_kind(bytes, offset) == Some(*b"IMAP") {
+                if bytes.get(offset..offset + 4) == Some(b"IMAP".as_slice()) {
                     return Err(error);
                 }
 
@@ -143,20 +88,19 @@ fn validate_child_chunks(bytes: &[u8], start: usize, end: usize) -> anyhow::Resu
             }
         };
 
-        if &chunk.kind == b"IMAP" {
-            validate_imap_chunk(bytes, &chunk)?;
-        }
-
-        if chunk.children_start < chunk.end {
-            validate_child_chunks(bytes, chunk.children_start, chunk.end)?;
-        }
+        (&chunk.kind == b"IMAP")
+            .then(|| validate_imap_chunk(bytes, &chunk))
+            .transpose()?;
+        (chunk.content_end < chunk.end)
+            .then(|| validate_child_chunks(bytes, chunk.content_end, chunk.end))
+            .transpose()?;
 
         offset = chunk.end;
     }
 
-    if offset != end {
-        bail!("child chunks ended at {offset}, expected {end}");
-    }
+    (offset == end)
+        .then_some(())
+        .ok_or_else(|| anyhow!("child chunks ended at {offset}, expected {end}"))?;
 
     Ok(())
 }
@@ -164,15 +108,14 @@ fn validate_child_chunks(bytes: &[u8], start: usize, end: usize) -> anyhow::Resu
 fn validate_imap(bytes: &[u8]) -> anyhow::Result<()> {
     let main = chunk_at(bytes, 8)?.ok_or_else(|| anyhow!("VOX file has no MAIN chunk"))?;
 
-    if &main.kind != b"MAIN" {
-        bail!("VOX file does not start with MAIN");
-    }
+    (&main.kind == b"MAIN")
+        .then_some(())
+        .ok_or_else(|| anyhow!("VOX file does not start with MAIN"))?;
+    (main.end == bytes.len())
+        .then_some(())
+        .ok_or_else(|| anyhow!("VOX file has data after MAIN"))?;
 
-    if main.end != bytes.len() {
-        bail!("VOX file has data after MAIN");
-    }
-
-    validate_child_chunks(bytes, main.children_start, main.end)
+    validate_child_chunks(bytes, main.content_end, main.end)
 }
 
 #[cfg(test)]

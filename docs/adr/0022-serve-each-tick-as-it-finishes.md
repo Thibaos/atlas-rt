@@ -61,3 +61,7 @@ readiness and activation batches.
 accepted (2026-10-22). Damps
 [0012](0012-simulation-thread-and-clock-ownership.md), which recorded one push
 per update, and leaves the cap there unchanged.
+
+Amended (simplification pass, 2026-12-14): the standalone frame log is removed.
+The per-tick pushes remain. See
+[0026](0026-one-world-map-and-per-cell-simulation.md).

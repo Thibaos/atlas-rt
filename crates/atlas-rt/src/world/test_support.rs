@@ -1,18 +1,81 @@
 use std::collections::HashMap;
 use std::ops::Neg;
 
-use dot_vox::{DotVoxData, Rotation, Voxel};
-use glam::{DMat4, DQuat, DVec3, DVec4, IVec3, IVec4, UVec3, Vec4Swizzles};
+use dot_vox::{Dict, DotVoxData, Frame, Model, Rotation, SceneNode, ShapeModel, Size, Voxel};
+use glam::{
+    DMat4, DQuat, DVec3, DVec4, IVec3, IVec4, Mat4, Quat, UVec3, Vec3A, Vec3Swizzles, Vec4Swizzles,
+};
 use tracing::info;
 
 use std::hash::{Hash, Hasher};
 
 use rustc_hash::FxHasher;
 
+use super::World;
 use super::grid;
 use super::load::build::load_unbudgeted;
-use super::load::scene_graph::{SceneGraphTraverser, VoxelPlacement};
-use super::{ModelSpec, World, scene_fixture};
+use super::load::scene_graph::{PlacedModel, VoxelPlacement, placements};
+
+#[derive(Debug)]
+pub(crate) struct ModelSpec {
+    pub(crate) size: (u32, u32, u32),
+    pub(crate) voxels: Vec<Voxel>,
+    pub(crate) rotation: u8,
+    pub(crate) translation: [i32; 3],
+}
+
+pub(crate) fn scene_fixture(specs: &[ModelSpec]) -> DotVoxData {
+    let children: Vec<u32> = (0..specs.len()).map(|k| (2 * k + 1) as u32).collect();
+    let mut scenes = vec![SceneNode::Group {
+        attributes: Dict::new(),
+        children,
+    }];
+
+    let mut models = Vec::new();
+    for (k, spec) in specs.iter().enumerate() {
+        let mut frame = Dict::new();
+        frame.insert("_r".to_owned(), spec.rotation.to_string());
+        frame.insert(
+            "_t".to_owned(),
+            format!(
+                "{} {} {}",
+                spec.translation[0], spec.translation[1], spec.translation[2]
+            ),
+        );
+
+        scenes.push(SceneNode::Transform {
+            attributes: Dict::new(),
+            frames: vec![Frame::new(frame)],
+            child: (2 * k + 2) as u32,
+            layer_id: 0,
+        });
+        scenes.push(SceneNode::Shape {
+            attributes: Dict::new(),
+            models: vec![ShapeModel {
+                model_id: k as u32,
+                attributes: Dict::new(),
+            }],
+        });
+        models.push(Model {
+            size: Size {
+                x: spec.size.0,
+                y: spec.size.1,
+                z: spec.size.2,
+            },
+            voxels: spec.voxels.clone(),
+        });
+    }
+
+    DotVoxData {
+        version: 200,
+        index_map: Vec::new(),
+        models,
+        palette: Vec::new(),
+        materials: Vec::new(),
+        scenes,
+        layers: Vec::new(),
+    }
+}
 
 const TRANSLATIONS: &[i32] = &[
     0, 1, -1, 3, -3, 2047, -2047, 2048, -2048, 2049, -2049, 100_000, -100_000, 1_000_000,
@@ -93,19 +156,40 @@ fn random_translation(rng: &mut Rng) -> [i32; 3] {
     [pick(), pick(), pick()]
 }
 
-fn collected_models(data: &DotVoxData) -> Vec<(IVec3, Rotation, UVec3, &[Voxel])> {
-    let mut world = World::default();
-    let mut loader = SceneGraphTraverser {
-        world: &mut world,
-        scene: data,
-        models: Vec::new(),
-    };
-    loader.traverse();
-    std::mem::take(&mut loader.models)
+fn collected_models(data: &DotVoxData) -> Vec<PlacedModel<'_>> {
+    placements(data)
 }
 
 fn rounded(value: f64) -> i32 {
     (value + 0.5).floor() as i32
+}
+
+fn legacy_float_transform(translation: IVec3, rotation: Rotation, size: UVec3) -> Mat4 {
+    use std::ops::{Add, Mul, Sub};
+
+    let mut translation = translation.as_vec3a().xzy();
+    translation.z *= -1.0;
+
+    let (quat, scale) = rotation.to_quat_scale();
+    let quat = Quat::from_array(quat);
+    let quat = Quat::from_xyzw(quat.x, quat.z, -quat.y, quat.w);
+    let scale = Vec3A::from_array(scale).xzy();
+
+    let mut offset = Vec3A::new(
+        if size.x.is_multiple_of(2) { 0.0 } else { 0.5 },
+        if size.z.is_multiple_of(2) { 0.0 } else { 0.5 },
+        if size.y.is_multiple_of(2) { 0.0 } else { -0.5 },
+    );
+
+    offset = quat.mul_vec3a(offset);
+
+    let center = quat.mul_vec3a(size.xzy().as_vec3a().mul(0.5));
+
+    Mat4::from_scale_rotation_translation(
+        scale.into(),
+        quat,
+        translation.sub(center.mul(scale)).add(offset).into(),
+    )
 }
 
 fn exact_oracle_transform(translation: IVec3, rotation: Rotation, size: UVec3) -> DMat4 {
@@ -165,7 +249,7 @@ fn exact_oracle_map(data: &DotVoxData) -> HashMap<IVec3, u8> {
 fn legacy_float_map(data: &DotVoxData) -> HashMap<IVec3, u8> {
     let mut map = HashMap::new();
     for (translation, rotation, size, voxels) in collected_models(data) {
-        let transform = SceneGraphTraverser::legacy_float_transform(translation, rotation, size);
+        let transform = legacy_float_transform(translation, rotation, size);
         for voxel in voxels.iter().copied() {
             let local = UVec3::new(
                 u32::from(voxel.x),
@@ -186,6 +270,29 @@ fn legacy_float_map(data: &DotVoxData) -> HashMap<IVec3, u8> {
 
 fn production_map(data: &DotVoxData) -> HashMap<IVec3, u8> {
     World::new(data).iter_voxels().collect()
+}
+
+#[test]
+fn a_scene_less_model_keeps_its_direct_model_coordinates() {
+    let data = DotVoxData {
+        version: 150,
+        index_map: Vec::new(),
+        models: vec![Model {
+            size: Size { x: 3, y: 2, z: 4 },
+            voxels: vec![Voxel {
+                x: 2,
+                y: 1,
+                z: 3,
+                i: 7,
+            }],
+        }],
+        palette: Vec::new(),
+        materials: Vec::new(),
+        scenes: Vec::new(),
+        layers: Vec::new(),
+    };
+
+    assert_eq!(production_map(&data).get(&IVec3::new(2, 3, 1)), Some(&7));
 }
 
 pub(crate) fn random_specs(rng: &mut Rng, rotation: u8) -> Vec<ModelSpec> {
@@ -327,8 +434,6 @@ fn serial_bounds(map: &HashMap<IVec3, u8>) -> Option<(IVec3, IVec3)> {
     })
 }
 
-/// Asserts the live Region build equals the serial placement oracle in content,
-/// count, and bounds.
 fn assert_matches_serial(data: &DotVoxData, case: &str) {
     let world = World::new(data);
     let serial = serial_map(data);
@@ -369,8 +474,6 @@ fn a_placement_off_the_lattice_is_clipped() {
     );
 }
 
-/// The voxels the serial placement oracle drops, counted from the same
-/// placements the loader walks.
 fn serial_clipped(data: &DotVoxData) -> usize {
     collected_models(data)
         .into_iter()
@@ -385,11 +488,6 @@ fn serial_clipped(data: &DotVoxData) -> usize {
         .fold(0usize, usize::saturating_add)
 }
 
-/// The randomised translations reach the lattice edges and values far outside
-/// them, so the scenes the placement tests build have voxels to clip. The
-/// build's clipped count must equal the voxels the serial oracle drops, and
-/// the total must be non-zero, because the deleted panic policy used to carry
-/// this coverage.
 #[test]
 fn randomized_scenes_clip_what_the_serial_oracle_drops() {
     let mut rng = Rng::new(0x0C11_9ED0);

@@ -13,8 +13,6 @@ pub struct MicroChunkSnapshot {
 }
 
 impl MicroChunkSnapshot {
-    /// A Snapshot that empties its Micro-chunk.
-    #[must_use]
     pub const fn cleared(global_coords: IVec3) -> Self {
         Self {
             global_coords,
@@ -22,25 +20,15 @@ impl MicroChunkSnapshot {
         }
     }
 
-    #[must_use]
     pub fn occupied_count(&self) -> usize {
-        self.chunk.occupied_count()
+        self.chunk.materials().len()
     }
 }
 
-/// # Errors
-///
-/// Infallible today; the fallible shape is the load pipeline's.
 pub fn emit_snapshots(world: &World) -> anyhow::Result<Vec<MicroChunkSnapshot>> {
     emit_snapshots_reporting(world, None)
 }
 
-/// Emits the world's snapshots from its live Micro-chunk entries, reporting how
-/// far the read has got.
-///
-/// # Errors
-///
-/// See [`emit_snapshots`]; the entry read cannot refuse.
 pub fn emit_snapshots_reporting(
     world: &World,
     progress: Option<&Progress>,
@@ -54,9 +42,9 @@ pub fn emit_snapshots_reporting(
     let mut next_step = VOXEL_STEP;
     let mut snapshots: Vec<MicroChunkSnapshot> = Vec::new();
 
-    for entry in world.entries() {
+    for (origin, entry) in world.entries() {
         if let Some(progress) = progress {
-            seen = seen.saturating_add(entry.chunk.materials().len());
+            seen = seen.saturating_add(entry.materials().len());
 
             while seen >= next_step {
                 progress.count_voxel(total, next_step);
@@ -65,8 +53,8 @@ pub fn emit_snapshots_reporting(
         }
 
         snapshots.push(MicroChunkSnapshot {
-            global_coords: entry.origin,
-            chunk: entry.chunk,
+            global_coords: origin,
+            chunk: entry.clone(),
         });
     }
 

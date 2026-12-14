@@ -1,0 +1,4 @@
+too-many-lines-threshold = 100
+excessive-nesting-threshold = 5
+max-struct-bools = 2
+max-fn-params-bools = 2

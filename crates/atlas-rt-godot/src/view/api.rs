@@ -1,16 +1,12 @@
-use std::{
-    path::Path,
-    sync::{Arc, Mutex, mpsc},
-};
+use std::path::Path;
 
 use atlas_rt::{
-    host::display_gate::DisplayGate,
     render::{
         capture,
         context::RenderContext,
         embedded::{EmbeddedPipeline, PublishedSlot, WrapTimes},
         output::delivery::SLOT_COUNT,
-        pipeline::{DEFAULT_FOV, FrameInput, task::DEFAULT_AO_SAMPLES},
+        pipeline::{DEFAULT_FOV, FrameInput, task::RenderMode},
     },
     world::{
         World,
@@ -18,31 +14,26 @@ use atlas_rt::{
         load::job::{Status, WorldUpdateJob},
     },
 };
-use godot::classes::{
-    Camera3D, Control, IControl, Material, RenderingServer, ShaderMaterial, Texture2Drd,
-};
+use godot::classes::{Camera3D, Control, IControl, RenderingServer, Texture2Drd};
 use godot::prelude::*;
 
 use crate::view::ATLAS_MODE_UNIFORM;
-use crate::worker::{FrameRequest, Worker, lock};
+
+pub(super) struct Session {
+    pub(super) gpu: RenderContext,
+    pub(super) pipeline: EmbeddedPipeline,
+    pub(super) job: WorldUpdateJob,
+    pub(super) published: Option<PublishedSlot>,
+}
 
 #[derive(GodotClass)]
 #[class(base=Control)]
 pub struct AtlasRtView {
-    fov: f32,
     pub(super) origin: Vector3,
     pub(super) basis: Basis,
-    pub(super) render_mode_index: i32,
+    pub(super) render_mode: RenderMode,
 
-    pub(super) gpu: Option<Arc<Mutex<RenderContext>>>,
-    pub(super) pipeline: Option<Arc<Mutex<EmbeddedPipeline>>>,
-    worker: Option<Worker>,
-    pub(super) job: Option<WorldUpdateJob>,
-
-    worker_publish_in: Option<mpsc::Receiver<PublishedSlot>>,
-    pub(super) display: DisplayGate,
-    pub(super) composite_material: Option<Gd<Material>>,
-    pub(super) material_detached: bool,
+    pub(super) session: Option<Session>,
     pub(super) zero_copy: bool,
     pub(super) wrapped_texture: Option<Gd<Texture2Drd>>,
     wrapped_at: [Option<u64>; SLOT_COUNT],
@@ -60,18 +51,10 @@ pub struct AtlasRtView {
 impl IControl for AtlasRtView {
     fn init(base: Base<Control>) -> Self {
         Self {
-            fov: DEFAULT_FOV,
             origin: Vector3::ZERO,
             basis: Basis::IDENTITY,
-            render_mode_index: 0,
-            gpu: None,
-            pipeline: None,
-            worker: None,
-            job: None,
-            worker_publish_in: None,
-            display: DisplayGate::new(),
-            composite_material: None,
-            material_detached: false,
+            render_mode: RenderMode::Voxel,
+            session: None,
             zero_copy: false,
             wrapped_texture: None,
             wrapped_at: [None; SLOT_COUNT],
@@ -91,70 +74,25 @@ impl IControl for AtlasRtView {
 
         self.match_viewport_size();
 
-        match RenderContext::new_headless() {
-            Ok(context) => {
-                let gpu = Arc::new(Mutex::new(context));
+        match self.create_session() {
+            Ok(session) => {
+                self.zero_copy = match Self::probe_backend(&session.gpu, &session.pipeline) {
+                    Ok(()) => true,
+                    Err(probe) => {
+                        godot_error!("atlas_rt: init probe failed: {}", probe);
 
-                let built = {
-                    let gpu_guard = lock(&gpu);
-                    let extent = self.viewport_extent();
-
-                    EmbeddedPipeline::new(
-                        &gpu_guard,
-                        if extent == [0, 0] {
-                            [1280, 720]
-                        } else {
-                            extent
-                        },
-                        DEFAULT_AO_SAMPLES,
-                    )
+                        false
+                    }
                 };
-
-                match built {
-                    Ok(pipeline) => {
-                        let shared_pipeline = Arc::new(Mutex::new(pipeline));
-
-                        let (published_tx, published_rx) = mpsc::channel();
-
-                        self.worker = Some(Worker::spawn(
-                            Arc::clone(&gpu),
-                            shared_pipeline.clone(),
-                            published_tx,
-                        ));
-
-                        let job = WorldUpdateJob::new();
-
-                        self.pipeline = Some(shared_pipeline.clone());
-                        self.worker_publish_in = Some(published_rx);
-                        self.job = Some(job);
-
-                        self.zero_copy = match Self::probe_backend(&gpu, &shared_pipeline) {
-                            Ok(()) => true,
-                            Err(probe) => {
-                                godot_error!("atlas_rt: init probe failed: {}", probe);
-
-                                false
-                            }
-                        };
-
-                        Signal::from_object_signal(
-                            &RenderingServer::singleton(),
-                            "frame_post_draw",
-                        )
-                        .connect(&Callable::from_object_method(
-                            &self.to_gd(),
-                            "on_frame_post_draw",
-                        ));
-                    }
-                    Err(err) => {
-                        godot_error!("atlas_rt: pipeline init failed: {}", err);
-                    }
-                }
-
-                self.gpu = Some(gpu);
+                self.session = Some(session);
+                Signal::from_object_signal(&RenderingServer::singleton(), "frame_post_draw")
+                    .connect(&Callable::from_object_method(
+                        &self.to_gd(),
+                        "on_frame_post_draw",
+                    ));
             }
-            Err(err) => {
-                godot_error!("atlas_rt: initialization failed: {}", err);
+            Err(error) => {
+                godot_error!("atlas_rt: {error}");
             }
         }
 
@@ -167,41 +105,45 @@ impl IControl for AtlasRtView {
         self.match_viewport_size();
         self.sync_camera();
 
-        let Some(worker) = &self.worker else {
+        let input = FrameInput {
+            view: self.view_matrix(),
+            extent: self.viewport_extent(),
+            fov: DEFAULT_FOV,
+            resized: false,
+            render_mode: self.render_mode,
+            delta_time: delta as f32,
+        };
+        let wrap_times = WrapTimes {
+            wrapped_at: self.wrapped_at,
+            tick: self.wrap_tick,
+        };
+        let Some(session) = self.session.as_mut() else {
             return;
         };
+        let published = session
+            .pipeline
+            .run_frame(&session.gpu, &input, &wrap_times);
 
-        worker.submit(FrameRequest {
-            input: FrameInput {
-                view: self.view_matrix(),
-                extent: self.viewport_extent(),
-                fov: self.fov,
-                resized: false,
-                render_mode: self.render_mode(),
-                delta_time: delta as f32,
-            },
-            wrap_times: WrapTimes {
-                wrapped_at: self.wrapped_at,
-                tick: self.wrap_tick,
-            },
-        });
+        match published {
+            Ok(Some(slot)) => session.published = Some(slot),
+            Ok(None) => {}
+            Err(error) => {
+                godot_error!("atlas_rt: frame failed: {error:#}");
+            }
+        }
     }
 
     fn draw(&mut self) {
+        let rect = Rect2::new(Vector2::ZERO, self.to_gd().get_size());
+
         let Some(wrapped) = &self.wrapped_texture else {
-            self.to_gd().draw_rect(
-                Rect2::new(Vector2::ZERO, self.to_gd().get_size()),
-                Color::from_rgba(0.02, 0.02, 0.03, 1.0),
-            );
+            self.to_gd()
+                .draw_rect(rect, Color::from_rgba(0.02, 0.02, 0.03, 1.0));
 
             return;
         };
 
-        self.to_gd().draw_texture_rect(
-            wrapped,
-            Rect2::new(Vector2::ZERO, self.to_gd().get_size()),
-            false,
-        );
+        self.to_gd().draw_texture_rect(wrapped, rect, false);
     }
 }
 
@@ -213,31 +155,25 @@ impl AtlasRtView {
 
         self.tick += 1;
 
-        let Some(published_in) = &self.worker_publish_in else {
+        let Some(session) = self.session.as_mut() else {
             return;
         };
-
-        let mut newest: Option<PublishedSlot> = None;
-
-        while let Ok(slot) = published_in.try_recv() {
-            newest = Some(slot);
-        }
-
         let Some(PublishedSlot {
             slot,
             version,
             generation,
             ..
-        }) = newest
+        }) = session.published.take()
         else {
             return;
         };
+        let admitted = session.job.admits(version);
 
         let Some(entry) = self.wrapped_at.get_mut(slot) else {
             return;
         };
 
-        if !self.display.admits(version) || !entry.is_none_or(|prev| prev < self.tick) {
+        if !admitted || !entry.is_none_or(|prev| prev < self.tick) {
             return;
         }
 
@@ -247,43 +183,27 @@ impl AtlasRtView {
 
         self.wrap_tick = self.tick + 1;
 
-        if self.zero_copy {
-            self.hand_off_zero_copy(slot);
+        if self.zero_copy
+            && let Err(error) = self.hand_off_zero_copy(slot)
+        {
+            godot_error!("atlas_rt: {error}");
         }
 
         self.settle_job(version, generation);
         self.to_gd().queue_redraw();
     }
 
-    /// Writes the last frame the view drew to `path` as a PNG, in the same
-    /// display encoding the composite shader applies, so a saved frame is the
-    /// picture on screen. Reads the delivery image back on the renderer's own
-    /// device, which needs no RenderingDevice from the engine: a headless run
-    /// saves frames as well as a windowed one.
-    ///
-    /// Returns false when no frame has been published yet or the write failed.
     #[func]
     pub fn save_capture(&mut self, path: GString) -> bool {
-        let Some(slot) = self.published_slot else {
-            godot_error!("atlas_rt: no frame has been published to save");
-
+        let (Some(slot), Some(session)) = (self.published_slot, self.session.as_ref()) else {
+            godot_error!("atlas_rt: no frame is available to save");
             return false;
         };
 
-        let (Some(gpu), Some(pipeline)) = (&self.gpu, &self.pipeline) else {
-            godot_error!("atlas_rt: no pipeline is initialized to save a frame from");
-
-            return false;
-        };
-
-        let saved = {
-            let gpu = lock(gpu);
-            let pipeline = lock(pipeline);
-
-            pipeline
-                .capture(&gpu, slot, self.render_mode())
-                .and_then(|frame| capture::save_png(Path::new(&path.to_string()), &frame))
-        };
+        let saved = session
+            .pipeline
+            .capture(&session.gpu, slot, self.render_mode)
+            .and_then(|frame| capture::save_png(Path::new(&path.to_string()), &frame));
 
         match saved {
             Ok(()) => {
@@ -299,16 +219,6 @@ impl AtlasRtView {
         }
     }
 
-    /// Status for the loading overlay and load buttons. Reports empty and idle,
-    /// loading, a resident world, or failure. A pipeline that failed to initialize
-    /// has no world or job and reports failure.
-    #[func]
-    pub fn job_status(&self) -> i32 {
-        self.status().code().into()
-    }
-
-    /// The status spelled out, so a host reads the state by name rather than by
-    /// code.
     #[func]
     pub fn job_status_name(&self) -> GString {
         GString::from(self.status().name())
@@ -335,26 +245,24 @@ impl AtlasRtView {
     }
 
     fn status(&self) -> Status {
-        self.job
+        self.session
             .as_ref()
-            .map_or(Status::Failed, WorldUpdateJob::status)
+            .map_or(Status::Failed, |session| session.job.status())
     }
 
-    /// Why the last job failed, for display. Empty while the last job did not
-    /// fail.
     #[func]
     pub fn job_error(&self) -> GString {
-        self.job
+        self.session
             .as_ref()
-            .and_then(WorldUpdateJob::error)
+            .and_then(|session| session.job.error())
             .map_or_else(GString::new, |reason| GString::from(reason.as_str()))
     }
 
-    /// Job progress from 0 to 1 for the loading overlay. Returns 1 when no job
-    /// is in flight.
     #[func]
     pub fn job_progress(&self) -> f64 {
-        self.job.as_ref().map_or(1.0, WorldUpdateJob::progress)
+        self.session
+            .as_ref()
+            .map_or(1.0, |session| session.job.progress())
     }
 
     #[func]
@@ -364,147 +272,45 @@ impl AtlasRtView {
     }
 
     #[func]
-    pub fn set_view(&mut self, origin: Vector3, basis: Basis) {
-        self.origin = origin;
-        self.basis = basis;
-    }
-
-    #[func]
     pub fn set_render_mode(&mut self, mode: i32) {
-        if !(0..=2).contains(&mode) {
+        let Some(render_mode) = Self::render_mode_from_code(mode) else {
             godot_error!("atlas_rt: render mode {mode} unsupported");
-
             return;
-        }
+        };
 
-        self.render_mode_index = mode;
+        self.render_mode = render_mode;
         self.sync_composite_mode();
     }
 
     fn sync_composite_mode(&self) {
-        let Some(material) = self.base().get_material() else {
-            return;
-        };
-
-        let Ok(mut shader) = material.try_cast::<ShaderMaterial>() else {
-            return;
-        };
-
-        shader.set_shader_parameter(ATLAS_MODE_UNIFORM, &self.render_mode_index.to_variant());
+        self.set_composite_parameter(
+            ATLAS_MODE_UNIFORM,
+            &Self::render_mode_code(self.render_mode).to_variant(),
+        );
     }
 
-    /// Returns at once. The read, the parse, the world build, and snapshot
-    /// emission run on a thread with no renderer access, and the finished
-    /// snapshots reach the renderer a few frames later. The old world stops
-    /// being displayed on this call.
     #[func]
     pub fn load_world(&mut self, path: GString) -> bool {
-        if self.job.is_none() {
-            return false;
-        }
-
-        let Some(job) = self.job.as_mut() else {
-            return false;
-        };
-
-        let version = Self::batch_version(&self.pipeline);
-
-        if let Err(refusal) = job.load(Self::source(&path), version) {
-            Self::report_refusal("load_world", refusal);
-
-            return false;
-        }
-
-        self.display.suppress(version);
-        self.suppress_display();
-
-        true
+        self.start_world("load_world", |job, version| {
+            job.load(Self::source(&path), version)
+        })
     }
 
-    /// Returns at once. The build runs on a thread with no renderer access, and
-    /// the finished snapshots reach the renderer a few frames later. The old
-    /// world stops being displayed on this call. `extent` is the ground area,
-    /// x by z, from the lattice's negative corner; the fill spans the full
-    /// lattice depth, so y is ignored. A negative extent fails the job with a
-    /// reason rather than being refused here, as a bad file does for a load.
     #[func]
     pub fn generate_world(&mut self, seed: i64, extent: Vector3i) -> bool {
-        if self.job.is_none() {
-            return false;
-        }
-
-        let Some(job) = self.job.as_mut() else {
-            return false;
-        };
-
-        let version = Self::batch_version(&self.pipeline);
-        let params = Self::generation_params(seed, extent);
-
-        if let Err(refusal) = job.generate(params, version) {
-            Self::report_refusal("generate_world", refusal);
-
-            return false;
-        }
-
-        self.display.suppress(version);
-        self.suppress_display();
-
-        true
+        self.start_world("generate_world", |job, version| {
+            job.generate(Self::generation_params(seed, extent), version)
+        })
     }
 
-    /// Returns at once. The build runs on a thread with no renderer access, and
-    /// the finished snapshots reach the renderer a few frames later. The old
-    /// world stops being displayed on this call. The ball is a fixed shape, so
-    /// it takes no Seed and no extent.
     #[func]
     pub fn sand_ball_world(&mut self) -> bool {
-        if self.job.is_none() {
-            return false;
-        }
-
-        let Some(job) = self.job.as_mut() else {
-            return false;
-        };
-
-        let version = Self::batch_version(&self.pipeline);
-
-        if let Err(refusal) = job.sand_ball(version) {
-            Self::report_refusal("sand_ball_world", refusal);
-
-            return false;
-        }
-
-        self.display.suppress(version);
-        self.suppress_display();
-
-        true
+        self.start_world("sand_ball_world", WorldUpdateJob::sand_ball)
     }
 
     #[func]
     pub fn clear_world(&mut self) -> bool {
-        if self.job.is_none() {
-            return false;
-        }
-
-        let version = Self::batch_version(&self.pipeline);
-
-        let accepted = match self.job.as_mut() {
-            Some(job) => match job.clear(version) {
-                Ok(()) => true,
-                Err(refusal) => {
-                    Self::report_refusal("clear_world", refusal);
-                    false
-                }
-            },
-            None => false,
-        };
-
-        if accepted {
-            self.display.suppress(version);
-            self.suppress_display();
-        }
-
-        accepted
+        self.start_world("clear_world", WorldUpdateJob::clear)
     }
 
     #[func]

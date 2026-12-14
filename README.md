@@ -84,8 +84,8 @@ How the flags combine:
 Each refusal names its reason, and prints before any window opens:
 
     Error: the world type bogus is not terrain, sand-ball or raining
-    Error: --world loads a file, so --world-type has nothing to select
-    Error: --world loads a file, so --extent has nothing to bound
+    Error: a world file and a world type conflict
+    Error: a world file and an extent conflict
 
 ### Captures
 
@@ -142,21 +142,8 @@ the top of the ball.
 
 The scene exists to watch the Falling granular rules at scale. The ball falls as
 a body: every grain moves on every tick, its vertical span stays at 128, and the
-bottom reaches the floor at tick 128. A tick serves the queue a Micro-chunk at a
-time and the commit writes a dense Micro-chunk whole, so the per-cell
-bookkeeping no longer dominates the tick.
-
-The ball's bench prints one row per window over 190 ticks. The fall, ticks 1 to
-128, holds its tick p95 to 7.4 ms against a 10 ms gate. The pile, ticks 129 to
-190, holds its tick p95 to 88.4 ms against a 360 ms gate. The same bench feeds
-the largest free-fall tick's batch, 2,722 Micro-chunk snapshots, to the input
-worker and prints the pack it takes for them: 1.9 ms, recorded rather than
-asserted. At the fixed 30 Hz tick the fall's 128 ticks are 128 / 30 = 4.3
-seconds of wall time.
-
-The sand settles on the floor under the ball, so the ball and the pile stay in
-one view. The binary logs the frame rate, the queued grain count and the rate
-the rules process grains once a second.
+bottom reaches the floor at tick 128. The sand settles on the floor under the
+ball, so the ball and the pile stay in one view.
 
 ### The rain
 
@@ -170,15 +157,12 @@ The holes are an emitter rather than a shape: every tick the simulation plants
 128 grains in the holes that are empty, and a hole fires at most every second
 tick, so no column ever holds two grains one cell apart. A grain falls from
 -1024 to the pile 1,023 cells below it, so the queue fills to about 131,000
-grains over the first 1,023 ticks and then holds there, and a tick's p95 over
-the plateau is about 148 ms. A grain changing its Micro-chunk every tick is most
-of that cost, since a falling grain is usually alone in its chunk.
+grains over the first 1,023 ticks and then holds there.
 
 The player spawns on the floor at the centre column, under a hole, so the rain
 falls on it and the pile grows at its feet. The pile is a grain deep over the
 whole disc within a few minutes and needs about 55 hours of arrivals to reach the
-plate, so the scene keeps raining. The frame log reports the grains emitted and
-skipped a tick beside the queue and the tick rate.
+plate, so the scene keeps raining.
 
 Run it without `--fly`: the floor holds the player, unlike the ball's crown.
 `--no-sim` builds the plate and the floor and rains nothing, because there is no

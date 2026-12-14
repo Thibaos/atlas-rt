@@ -2,10 +2,6 @@ use std::ops::Neg;
 
 use glam::{Mat4, Vec3, Vec4};
 
-/// Builds the ray generator's world-to-view matrix.
-///
-/// `axes` are the camera's right, up and viewing direction in world space.
-/// They form the matrix rows, mapping to view x, y and z, respectively.
 #[must_use]
 pub fn camera_view(origin: Vec3, axes: [Vec3; 3]) -> Mat4 {
     let [right, up, forward] = axes;
@@ -23,12 +19,6 @@ pub fn camera_view(origin: Vec3, axes: [Vec3; 3]) -> Mat4 {
     )
 }
 
-/// Mirrors a host camera's right axis to match the standalone app's view.
-///
-/// The renderer uses a left-handed world, and the ray generator maps view +x to
-/// screen right. An unchanged right-handed host basis puts world +x on the
-/// opposite side of the frame. Negating the camera's right axis compensates for
-/// the world's x mirror.
 #[must_use]
 pub fn mirror_right(axes: [Vec3; 3]) -> [Vec3; 3] {
     let [right, up, forward] = axes;
@@ -40,8 +30,6 @@ pub fn mirror_right(axes: [Vec3; 3]) -> [Vec3; 3] {
 mod tests {
     use super::*;
 
-    /// Tolerance in world units for f32 differences between equivalent views
-    /// at the renderer's camera distances.
     const EPSILON: f32 = 1.0e-2;
 
     fn near(actual: f32, expected: f32) -> bool {
@@ -56,27 +44,22 @@ mod tests {
         matrix.to_cols_array_2d()
     }
 
-    /// A point on the camera's right reads positive, one on its left negative.
-    /// View x is that axis, because the ray generator turns it into screen right.
     fn screen_x(view: Mat4, point: Vec3) -> f32 {
         view.transform_point3(point).x
     }
 
-    /// The direction the camera looks along and its up, for a yaw and a pitch.
     fn pose(yaw: f32, pitch: f32) -> (Vec3, Vec3) {
         let rotation = glam::Quat::from_rotation_y(yaw) * glam::Quat::from_rotation_x(pitch);
 
         (rotation.mul_vec3(Vec3::NEG_Z), rotation.mul_vec3(Vec3::Y))
     }
 
-    /// A right-handed host camera basis, with right computed as `forward x up`.
     fn host_basis(yaw: f32, pitch: f32) -> [Vec3; 3] {
         let (forward, up) = pose(yaw, pitch);
 
         [forward.cross(up), up, forward]
     }
 
-    /// The camera axes a view matrix carries.
     fn view_axes(view: Mat4) -> [Vec3; 3] {
         let [row_0, row_1, row_2, _] = view.to_cols_array_2d();
 
@@ -87,7 +70,6 @@ mod tests {
         ]
     }
 
-    /// The view the standalone app builds for the same pose.
     fn standalone_view(eye: Vec3, yaw: f32, pitch: f32) -> Mat4 {
         let (forward, up) = pose(yaw, pitch);
         let basis = glam::camera::lh::view::look_at_mat4(eye, eye + forward, up);

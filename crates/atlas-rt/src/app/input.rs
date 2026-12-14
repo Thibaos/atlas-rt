@@ -2,10 +2,7 @@ use std::collections::HashSet;
 use std::time::Instant;
 
 use atlas_rt::sim::InputSample;
-use winit::{
-    event::MouseButton,
-    keyboard::{Key, NamedKey},
-};
+use winit::keyboard::{Key, NamedKey};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum InputKey {
@@ -15,65 +12,50 @@ pub enum InputKey {
     Right,
     Up,
     Down,
-    ToggleRenderMode,
     Close,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum InputButton {
-    Left,
-    Middle,
-    Right,
 }
 
 #[derive(Default)]
 pub struct Input {
     pub down: HashSet<InputKey>,
-    pub just_pressed: HashSet<InputKey>,
+    pub jump: bool,
     pub scroll_delta: f32,
     pub mouse_motion: (f64, f64),
-    pub buttons_down: HashSet<InputButton>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Axes {
+    pub strafe: f32,
+    pub forward: f32,
+    pub up: f32,
 }
 
 impl Input {
     pub fn clear(&mut self) {
-        self.just_pressed.clear();
+        self.jump = false;
         self.scroll_delta = 0.0;
         self.mouse_motion = (0.0, 0.0);
     }
+
+    pub fn axes(&self) -> Axes {
+        let held = |key| if self.down.contains(&key) { 1.0 } else { 0.0 };
+
+        Axes {
+            strafe: held(InputKey::Right) - held(InputKey::Left),
+            forward: held(InputKey::Forward) - held(InputKey::Backward),
+            up: held(InputKey::Up) - held(InputKey::Down),
+        }
+    }
 }
 
-/// One frame's movement keys rotated into world space by `yaw`, with a Space
-/// press this frame stamped as the sample's jump edge.
 pub fn sample(yaw: f32, input: &Input) -> InputSample {
-    let mut strafe = 0.0;
+    let axes = input.axes();
+    let jump_edge = input.jump.then(Instant::now);
 
-    if input.down.contains(&InputKey::Right) {
-        strafe += 1.0;
-    }
-
-    if input.down.contains(&InputKey::Left) {
-        strafe -= 1.0;
-    }
-
-    let mut forward = 0.0;
-
-    if input.down.contains(&InputKey::Forward) {
-        forward += 1.0;
-    }
-
-    if input.down.contains(&InputKey::Backward) {
-        forward -= 1.0;
-    }
-
-    let jump_edge = input
-        .just_pressed
-        .contains(&InputKey::Up)
-        .then(Instant::now);
-
-    InputSample::from_local(yaw, strafe, forward, jump_edge)
+    InputSample::from_local(yaw, axes.strafe, axes.forward, jump_edge)
 }
 
+#[allow(clippy::wildcard_enum_match_arm)]
 pub fn map_key(key: &Key) -> Option<InputKey> {
     match key {
         Key::Character(ch) => match ch.as_str() {
@@ -86,16 +68,6 @@ pub fn map_key(key: &Key) -> Option<InputKey> {
         Key::Named(NamedKey::Space) => Some(InputKey::Up),
         Key::Named(NamedKey::Control) => Some(InputKey::Down),
         Key::Named(NamedKey::Escape) => Some(InputKey::Close),
-        Key::Named(NamedKey::Tab) => Some(InputKey::ToggleRenderMode),
-        _ => None,
-    }
-}
-
-pub const fn map_mouse_button(button: MouseButton) -> Option<InputButton> {
-    match button {
-        MouseButton::Left => Some(InputButton::Left),
-        MouseButton::Middle => Some(InputButton::Middle),
-        MouseButton::Right => Some(InputButton::Right),
         _ => None,
     }
 }
@@ -109,39 +81,20 @@ mod tests {
     const EPSILON: f32 = 0.00001;
 
     #[test]
-    fn held_vs_just_pressed_set_semantics() {
-        let mut input = Input::default();
-
-        input.down.insert(InputKey::Forward);
-        input.just_pressed.insert(InputKey::Forward);
-        assert!(input.down.contains(&InputKey::Forward));
-        assert!(input.just_pressed.contains(&InputKey::Forward));
-
-        input.clear();
-        assert!(input.down.contains(&InputKey::Forward));
-        assert!(!input.just_pressed.contains(&InputKey::Forward));
-
-        input.down.remove(&InputKey::Forward);
-        assert!(!input.down.contains(&InputKey::Forward));
-    }
-
-    #[test]
     fn end_frame_clears_per_frame_state() {
         let mut input = Input::default();
         input.down.insert(InputKey::Forward);
-        input.just_pressed.insert(InputKey::Close);
+        input.jump = true;
         input.scroll_delta = 3.0;
         input.mouse_motion = (10.0, -5.0);
-        input.buttons_down.insert(InputButton::Right);
 
         input.clear();
 
-        assert!(input.just_pressed.is_empty());
+        assert!(!input.jump);
         assert!(input.scroll_delta.abs() < EPSILON);
         assert_eq!(input.mouse_motion, (0.0, 0.0));
 
         assert!(input.down.contains(&InputKey::Forward));
-        assert!(input.buttons_down.contains(&InputButton::Right));
     }
 
     #[test]
@@ -167,7 +120,7 @@ mod tests {
         let mut input = Input::default();
         input.down.insert(InputKey::Left);
         input.down.insert(InputKey::Right);
-        input.just_pressed.insert(InputKey::Up);
+        input.jump = true;
 
         let pressed = sample(0.0, &input);
 
@@ -199,28 +152,7 @@ mod tests {
             map_key(&Key::Named(NamedKey::Escape)),
             Some(InputKey::Close)
         );
-        assert_eq!(
-            map_key(&Key::Named(NamedKey::Tab)),
-            Some(InputKey::ToggleRenderMode)
-        );
-
         assert_eq!(map_key(&char_key("w")), None);
         assert_eq!(map_key(&Key::Named(NamedKey::Enter)), None);
-    }
-
-    #[test]
-    fn maps_winit_buttons_to_actions() {
-        assert_eq!(map_mouse_button(MouseButton::Left), Some(InputButton::Left));
-        assert_eq!(
-            map_mouse_button(MouseButton::Middle),
-            Some(InputButton::Middle)
-        );
-        assert_eq!(
-            map_mouse_button(MouseButton::Right),
-            Some(InputButton::Right)
-        );
-        assert_eq!(map_mouse_button(MouseButton::Back), None);
-        assert_eq!(map_mouse_button(MouseButton::Forward), None);
-        assert_eq!(map_mouse_button(MouseButton::Other(1)), None);
     }
 }

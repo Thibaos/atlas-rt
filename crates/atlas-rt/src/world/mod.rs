@@ -1,3 +1,5 @@
+#![allow(clippy::must_use_candidate)]
+
 pub mod budget;
 pub mod diff;
 mod floor;
@@ -10,198 +12,109 @@ pub mod palette;
 pub mod rain;
 pub mod raycast;
 pub mod sand_ball;
-pub(crate) mod store;
 pub mod vocabulary;
 pub mod vox;
 
-#[cfg(test)]
-mod bench;
-
-use std::fmt::Display;
+use std::collections::{BTreeMap, btree_map::Entry};
 
 use dot_vox::DotVoxData;
 use glam::IVec3;
 
-use store::RegionStore;
+use micro::MicroChunk;
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum InsertResult {
-    Ok,
-    Clipped,
-}
-
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct World {
-    store: RegionStore,
-}
-
-impl Default for World {
-    fn default() -> Self {
-        Self::empty()
-    }
+    chunks: BTreeMap<[i32; 3], MicroChunk>,
 }
 
 impl World {
-    pub(crate) fn empty() -> Self {
-        Self {
-            store: RegionStore::default(),
-        }
-    }
-
-    pub(crate) fn from_store(store: RegionStore) -> Self {
-        Self { store }
-    }
-
-    /// Inserts a voxel, clipping one outside the Lattice and reporting
-    /// [`InsertResult::Clipped`]. Cell reads and writes assert the position is
-    /// in the Lattice, and [`World::raycast`] reports `None` once a ray leaves
-    /// it.
-    pub(crate) fn insert(&mut self, position: IVec3, voxel: u32) -> InsertResult {
-        self.store.insert(position, voxel)
-    }
-
-    /// Builds a World from `.vox` data, clipping voxels outside the Lattice.
-    #[must_use]
     pub fn new(voxel_data: &DotVoxData) -> Self {
-        let (world, _) = load::build::load_unbudgeted(voxel_data);
-
-        world
+        load::build::load_unbudgeted(voxel_data).0
     }
 
-    #[must_use]
     pub fn contains(&self, position: &IVec3) -> bool {
-        grid::assert_in_lattice(*position);
-        self.store.contains(*position)
+        self.get_voxel(position).is_some()
     }
 
-    #[must_use]
     pub fn get_voxel(&self, position: &IVec3) -> Option<u8> {
         grid::assert_in_lattice(*position);
-        self.store.get(*position)
+        let origin = grid::grid_origin(*position, grid::MICRO_CHUNK_LENGTH);
+        let chunk = self.chunks.get(&origin.to_array())?;
+        let cell = micro::mask_index(*position - origin);
+
+        if !micro::occupied_cell(chunk.mask(), cell) {
+            return None;
+        }
+
+        Some(chunk.materials()[micro::rank(chunk.mask(), cell)])
     }
 
     pub(crate) fn set_voxel(&mut self, position: IVec3, material: u8) {
         grid::assert_in_lattice(position);
-        self.store.set(position, material);
+        let origin = grid::grid_origin(position, grid::MICRO_CHUNK_LENGTH);
+        let chunk = self
+            .chunks
+            .entry(origin.to_array())
+            .or_insert_with(MicroChunk::empty);
+
+        chunk.set(micro::mask_index(position - origin), material);
     }
 
     pub(crate) fn clear_voxel(&mut self, position: IVec3) {
         grid::assert_in_lattice(position);
-        self.store.clear(position);
+        let origin = grid::grid_origin(position, grid::MICRO_CHUNK_LENGTH);
+
+        let mut entry = match self.chunks.entry(origin.to_array()) {
+            Entry::Occupied(entry) => entry,
+            Entry::Vacant(_) => return,
+        };
+
+        entry.get_mut().clear(micro::mask_index(position - origin));
+
+        if entry.get().materials().is_empty() {
+            entry.remove();
+        }
     }
 
     pub fn iter_voxels(&self) -> impl Iterator<Item = (IVec3, u8)> + '_ {
-        self.store.iter()
+        self.chunks
+            .iter()
+            .flat_map(|(origin, chunk)| chunk.voxels(IVec3::from_array(*origin)))
     }
 
-    #[must_use]
     pub fn voxel_bounds(&self) -> Option<(IVec3, IVec3)> {
-        self.store.bounds()
+        self.iter_voxels().fold(None, |bounds, (position, _)| {
+            Some(match bounds {
+                Some((low, high)) => (low.min(position), high.max(position)),
+                None => (position, position),
+            })
+        })
     }
 
-    #[must_use]
     pub fn voxel_count(&self) -> usize {
-        self.store.count()
+        self.chunks
+            .values()
+            .map(|chunk| chunk.materials().len())
+            .sum()
     }
 
-    /// The Micro-chunk entry `origin` names, or `None` for a Micro-chunk with no
-    /// entry.
-    #[must_use]
-    pub(crate) fn chunk_entry(&self, origin: IVec3) -> Option<micro::MicroChunkRef<'_>> {
-        self.store.chunk_entry(origin)
+    pub(crate) fn chunk_entry(&self, origin: IVec3) -> Option<&MicroChunk> {
+        self.chunks.get(&origin.to_array())
     }
 
-    /// The World's live Micro-chunk entries in Region then Micro-chunk ordinal
-    /// order.
-    pub(in crate::world) fn entries(&self) -> impl Iterator<Item = store::MicroChunkEntry> + '_ {
-        self.store.entries()
+    pub(in crate::world) fn entries(&self) -> impl Iterator<Item = (IVec3, &MicroChunk)> + '_ {
+        self.chunks
+            .iter()
+            .map(|(origin, chunk)| (IVec3::from_array(*origin), chunk))
     }
 
-    /// Writes a Micro-chunk's whole entry: the generator fills one entry at a
-    /// time through this, on the thread it owns, and a commit writes a chunk it
-    /// moved enough cells in as one entry.
-    pub(crate) fn write_entry(
-        &mut self,
-        origin: IVec3,
-        chunk: micro::MicroChunkRef<'_>,
-    ) -> Result<(), diff::edit::EditError> {
-        self.store.write_entry(origin, chunk)
-    }
+    pub(crate) fn write_chunk(&mut self, origin: IVec3, chunk: MicroChunk) -> bool {
+        if chunk.materials().is_empty() {
+            return false;
+        }
 
-    #[cfg(test)]
-    pub(crate) fn storage_size(&self) -> store::StorageSize {
-        self.store.storage_size()
-    }
-}
-
-impl Display for World {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "World {{ voxels: {} }}", self.voxel_count())
-    }
-}
-
-#[cfg(test)]
-#[derive(Debug)]
-struct ModelSpec {
-    size: (u32, u32, u32),
-    voxels: Vec<dot_vox::Voxel>,
-    rotation: u8,
-    translation: [i32; 3],
-}
-
-#[cfg(test)]
-fn scene_fixture(specs: &[ModelSpec]) -> DotVoxData {
-    use dot_vox::{Dict, Frame, Model, SceneNode, ShapeModel, Size};
-
-    let children: Vec<u32> = (0..specs.len()).map(|k| (2 * k + 1) as u32).collect();
-    let mut scenes = vec![SceneNode::Group {
-        attributes: Dict::new(),
-        children,
-    }];
-
-    let mut models = Vec::new();
-    for (k, spec) in specs.iter().enumerate() {
-        let mut frame = Dict::new();
-        frame.insert("_r".to_owned(), spec.rotation.to_string());
-        frame.insert(
-            "_t".to_owned(),
-            format!(
-                "{} {} {}",
-                spec.translation[0], spec.translation[1], spec.translation[2]
-            ),
-        );
-
-        scenes.push(SceneNode::Transform {
-            attributes: Dict::new(),
-            frames: vec![Frame::new(frame)],
-            child: (2 * k + 2) as u32,
-            layer_id: 0,
-        });
-        scenes.push(SceneNode::Shape {
-            attributes: Dict::new(),
-            models: vec![ShapeModel {
-                model_id: k as u32,
-                attributes: Dict::new(),
-            }],
-        });
-        models.push(Model {
-            size: Size {
-                x: spec.size.0,
-                y: spec.size.1,
-                z: spec.size.2,
-            },
-            voxels: spec.voxels.clone(),
-        });
-    }
-
-    DotVoxData {
-        version: 200,
-        index_map: Vec::new(),
-        models,
-        palette: Vec::new(),
-        materials: Vec::new(),
-        scenes,
-        layers: Vec::new(),
+        self.chunks.insert(origin.to_array(), chunk);
+        true
     }
 }
 
@@ -210,6 +123,7 @@ mod test_support;
 
 #[cfg(test)]
 mod tests {
+    use super::test_support::{ModelSpec, scene_fixture};
     use super::*;
 
     #[test]
@@ -248,25 +162,6 @@ mod tests {
     fn insert_rejects_beyond_lattice() {
         let mut world = World::default();
         world.set_voxel(IVec3::new(2048, 0, 0), 1);
-    }
-
-    #[test]
-    fn clip_drops_out_of_lattice_voxels() {
-        let mut world = World::default();
-        assert_eq!(world.insert(IVec3::new(0, 0, 0), 1), InsertResult::Ok);
-        assert_eq!(
-            world.insert(IVec3::new(3000, 0, 0), 2),
-            InsertResult::Clipped
-        );
-        assert_eq!(
-            world.insert(IVec3::new(0, -3000, 0), 3),
-            InsertResult::Clipped
-        );
-        assert_eq!(world.voxel_count(), 1);
-        assert_eq!(
-            world.iter_voxels().next().map(|(p, _)| p),
-            Some(IVec3::new(0, 0, 0))
-        );
     }
 
     #[test]

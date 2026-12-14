@@ -152,3 +152,8 @@ to a 2,000,000-cell rail.
 Amended (2026-10-22) by [0021](0021-drain-the-whole-queue.md): the rail is
 removed, so a tick drains the whole queue and **Sweep** and **Cell cap** leave
 `GLOSSARY.md`.
+
+Amended (simplification pass, 2026-12-14): 0024's supersession of the per-cell
+overlay and the unchanged commit path is itself superseded by
+[0026](0026-one-world-map-and-per-cell-simulation.md). The per-cell overlay and
+the per-cell edit commit described here are in force again.

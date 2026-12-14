@@ -52,6 +52,12 @@ accepted (godot-integration ticket 07, 2026-09-07). Amends ADR 0006 (Delivery
 ring widened two -> three slots); ADR 0002's dangling 0007 pointer was
 already corrected by ticket 05 to cite 0006.
 
+Amended (simplification pass, 2026-12-14): the Godot extension no longer runs
+its own worker thread. `process` submits `EmbeddedPipeline::run_frame`
+synchronously and stores the published slot for `frame_post_draw`; the ring,
+rewrite gate and bounded fence wait remain. See
+[0026](0026-one-world-map-and-per-cell-simulation.md).
+
 ## Considered Options
 
 - **Two-slot ring on timing alone** (ADR 0006 as written). Rejected: with

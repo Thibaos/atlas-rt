@@ -6,29 +6,18 @@ use std::{
 
 use tracing::warn;
 
-/// A Material index's simulation behavior.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rule {
     Solid,
     FallingGranular,
 }
 
-/// A Material index's simulation behavior and whether the occupied voxel
-/// blocks the player.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PhysicalMaterial {
     pub rule: Rule,
     pub solid: bool,
 }
 
-const BUILT_IN: PhysicalMaterial = PhysicalMaterial {
-    rule: Rule::Solid,
-    solid: true,
-};
-
-/// The mapping from Material index to simulation behavior and player
-/// solidity. It sits beside the Palette rather than inside it, and occupancy
-/// still decides whether a voxel exists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PhysicalMaterialTable {
     entries: [PhysicalMaterial; 256],
@@ -37,29 +26,24 @@ pub struct PhysicalMaterialTable {
 impl Default for PhysicalMaterialTable {
     fn default() -> Self {
         Self {
-            entries: [BUILT_IN; 256],
+            entries: [PhysicalMaterial {
+                rule: Rule::Solid,
+                solid: true,
+            }; 256],
         }
     }
 }
 
 impl PhysicalMaterialTable {
-    /// The entry for `index`, solid and player-blocking unless an override
-    /// named it.
-    #[must_use]
-    #[allow(clippy::indexing_slicing)] // a u8 reaches all 256 entries
     pub const fn get(self, index: u8) -> PhysicalMaterial {
         self.entries[index as usize]
     }
 
-    #[allow(clippy::indexing_slicing)] // a u8 reaches all 256 entries
     pub(in crate::world) const fn set(&mut self, index: u8, material: PhysicalMaterial) {
         self.entries[index as usize] = material;
     }
 }
 
-/// One invalid record in a rejected override: the line the author has to fix
-/// and the reason it failed. `line` is `None` when the whole file failed, as
-/// an unreadable file has no line to name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rejection {
     pub line: Option<usize>,
@@ -77,9 +61,6 @@ impl Display for Rejection {
     }
 }
 
-/// A world's Physical material override, decided by presence: absent is the
-/// normal case, applied is a parsed file, rejected is a present file that
-/// failed for any reason.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Override {
     Absent,
@@ -87,14 +68,6 @@ pub enum Override {
     Rejected(Vec<Rejection>),
 }
 
-/// Parses a `.vox_mat` body, one `material <index> <rule> solid=<bool>`
-/// record per line, ignoring comments and blank lines.
-///
-/// # Errors
-///
-/// Returns every invalid record with its line number and reason instead of
-/// stopping at the first, so the caller can discard the whole file and report
-/// all of an author's typos at once.
 pub fn parse_override(text: &str) -> Result<PhysicalMaterialTable, Vec<Rejection>> {
     let mut table = PhysicalMaterialTable::default();
     let mut rejections = Vec::new();
@@ -109,7 +82,7 @@ pub fn parse_override(text: &str) -> Result<PhysicalMaterialTable, Vec<Rejection
         match parse_record(record) {
             Ok((index, material)) => table.set(index, material),
             Err(reason) => rejections.push(Rejection {
-                line: Some(offset.saturating_add(1)),
+                line: Some(offset + 1),
                 reason,
             }),
         }
@@ -124,65 +97,47 @@ pub fn parse_override(text: &str) -> Result<PhysicalMaterialTable, Vec<Rejection
 
 fn parse_record(record: &str) -> Result<(u8, PhysicalMaterial), String> {
     let mut fields = record.split_whitespace();
-    let keyword = fields
-        .next()
-        .ok_or_else(|| String::from("expected a `material` record"))?;
+    let keyword = fields.next().unwrap_or("");
 
-    if keyword != "material" {
-        return Err(format!("expected a `material` record, found `{keyword}`"));
-    }
+    (keyword == "material")
+        .then_some(())
+        .ok_or_else(|| format!("expected a `material` record, found `{keyword}`"))?;
 
-    let index = fields
+    let field = fields
         .next()
-        .ok_or_else(|| String::from("missing the material index"))
-        .and_then(parse_index)?;
-    let rule = fields
+        .ok_or_else(|| String::from("missing the material index"))?;
+    let index = field
+        .parse::<i64>()
+        .map_err(|_| format!("material index `{field}` is not a number"))?;
+    let index = u8::try_from(index)
+        .map_err(|_| format!("material index {index} is outside 0 through 255"))?;
+    let field = fields
         .next()
-        .ok_or_else(|| String::from("missing the rule"))
-        .and_then(parse_rule)?;
-    let solid = fields
+        .ok_or_else(|| String::from("missing the rule"))?;
+    let rule = [
+        ("solid", Rule::Solid),
+        ("falling_granular", Rule::FallingGranular),
+    ]
+    .into_iter()
+    .find_map(|(name, rule)| (name == field).then_some(rule))
+    .ok_or_else(|| format!("unknown rule `{field}`"))?;
+    let field = fields
         .next()
-        .ok_or_else(|| String::from("missing the `solid=` flag"))
-        .and_then(parse_solid)?;
+        .ok_or_else(|| String::from("missing the `solid=` flag"))?;
+    let Some(flag) = field.strip_prefix("solid=") else {
+        return Err(format!("expected `solid=<true-or-false>`, found `{field}`"));
+    };
+    let solid = flag
+        .parse()
+        .map_err(|_| format!("`{field}` is not `true` or `false`"))?;
 
-    if let Some(extra) = fields.next() {
-        return Err(format!("unexpected `{extra}` after the `solid=` flag"));
-    }
+    fields.next().map_or(Ok(()), |extra| {
+        Err(format!("unexpected `{extra}` after the `solid=` flag"))
+    })?;
 
     Ok((index, PhysicalMaterial { rule, solid }))
 }
 
-fn parse_index(field: &str) -> Result<u8, String> {
-    let index = field
-        .parse::<i64>()
-        .map_err(|_| format!("material index `{field}` is not a number"))?;
-
-    u8::try_from(index).map_err(|_| format!("material index {index} is outside 0 through 255"))
-}
-
-fn parse_rule(field: &str) -> Result<Rule, String> {
-    match field {
-        "solid" => Ok(Rule::Solid),
-        "falling_granular" => Ok(Rule::FallingGranular),
-        _ => Err(format!("unknown rule `{field}`")),
-    }
-}
-
-fn parse_solid(field: &str) -> Result<bool, String> {
-    let Some(flag) = field.strip_prefix("solid=") else {
-        return Err(format!("expected `solid=<true-or-false>`, found `{field}`"));
-    };
-
-    match flag {
-        "true" => Ok(true),
-        "false" => Ok(false),
-        _ => Err(format!("`{field}` is not `true` or `false`")),
-    }
-}
-
-/// A world file's Physical material override, `<path>_mat` beside it, so
-/// `castle.vox` reads `castle.vox_mat`.
-#[must_use]
 pub fn override_path(world_path: &Path) -> PathBuf {
     let mut path = world_path.as_os_str().to_os_string();
     path.push("_mat");
@@ -190,9 +145,20 @@ pub fn override_path(world_path: &Path) -> PathBuf {
     PathBuf::from(path)
 }
 
-/// Reads a world's Physical material override. A missing file is `Absent`; a
-/// present file that cannot be read or parsed is `Rejected`.
-#[must_use]
+pub fn load_table(world_path: Option<&Path>) -> PhysicalMaterialTable {
+    let Some(world_path) = world_path else {
+        return PhysicalMaterialTable::default();
+    };
+
+    let path = override_path(world_path);
+
+    match load_override(&path) {
+        Override::Absent => PhysicalMaterialTable::default(),
+        Override::Applied(table) => *table,
+        Override::Rejected(rejections) => rejected(&path, rejections),
+    }
+}
+
 pub fn load_override(path: &Path) -> Override {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
@@ -218,36 +184,21 @@ pub fn load_override(path: &Path) -> Override {
     }
 }
 
-/// The world's Physical material table: its sibling override when that file
-/// loads, the built-in table otherwise, with one terminal warning per rejection.
-#[must_use]
-pub fn load_table(world_path: Option<&Path>) -> PhysicalMaterialTable {
-    let Some(world_path) = world_path else {
-        return PhysicalMaterialTable::default();
-    };
+fn rejected(path: &Path, rejections: Vec<Rejection>) -> PhysicalMaterialTable {
+    let file = path.display().to_string();
+    let rejected = rejections
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ");
 
-    let path = override_path(world_path);
+    warn!(
+        file = file.as_str(),
+        rejected = ?rejections,
+        "atlas_rt: rejected {file}: {rejected}; using the built-in table"
+    );
 
-    match load_override(&path) {
-        Override::Absent => PhysicalMaterialTable::default(),
-        Override::Applied(table) => *table,
-        Override::Rejected(rejections) => {
-            let file = path.display().to_string();
-            let rejected = rejections
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("; ");
-
-            warn!(
-                file = file.as_str(),
-                rejected = ?rejections,
-                "atlas_rt: rejected {file}: {rejected}; using the built-in table"
-            );
-
-            PhysicalMaterialTable::default()
-        }
-    }
+    PhysicalMaterialTable::default()
 }
 
 #[cfg(test)]

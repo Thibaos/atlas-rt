@@ -3,35 +3,22 @@ use rustc_hash::FxHashSet;
 
 use super::snapshot::MicroChunkSnapshot;
 
-/// The coordinates the renderer holds content for.
 pub type TrackedCoords = FxHashSet<IVec3>;
 
-/// Planned snapshots and the coordinates tracked after applying them.
-///
-/// The change queue keeps the last entry in `snapshots` for each coordinate.
-/// `tracked` contains the coordinates with content after the batch is applied.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Batch {
     pub snapshots: Vec<MicroChunkSnapshot>,
     pub tracked: TrackedCoords,
 }
 
-/// The incoming snapshots alone, with no clears for the rest of the world.
-#[must_use]
 pub fn plan_edit(incoming: Vec<MicroChunkSnapshot>, tracked: &TrackedCoords) -> Batch {
     assemble(tracked, incoming)
 }
 
-/// Clears every tracked coordinate with a zero-mask snapshot and stops tracking it.
-#[must_use]
 pub fn plan_clear(tracked: &TrackedCoords) -> Batch {
     assemble(tracked, clears(tracked))
 }
 
-/// A zero-mask snapshot for every tracked coordinate first, then the incoming
-/// snapshots, so a coordinate present in both worlds keeps the incoming content
-/// under the queue's last-wins rule.
-#[must_use]
 pub fn plan_load(incoming: Vec<MicroChunkSnapshot>, tracked: &TrackedCoords) -> Batch {
     let mut snapshots = clears(tracked);
     snapshots.extend(incoming);
@@ -39,7 +26,6 @@ pub fn plan_load(incoming: Vec<MicroChunkSnapshot>, tracked: &TrackedCoords) -> 
     assemble(tracked, snapshots)
 }
 
-/// Sorted so an outgoing batch is the same every run.
 fn clears(tracked: &TrackedCoords) -> Vec<MicroChunkSnapshot> {
     let mut coords: Vec<IVec3> = tracked.iter().copied().collect();
     coords.sort_unstable_by_key(IVec3::to_array);
@@ -85,7 +71,6 @@ mod tests {
         }
     }
 
-    /// The change queue's coalescing: the last write for a coordinate wins.
     fn last_wins(snapshots: &[MicroChunkSnapshot]) -> HashMap<IVec3, MicroChunkSnapshot> {
         let mut resident = HashMap::new();
 

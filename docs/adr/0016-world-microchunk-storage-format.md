@@ -102,6 +102,13 @@ feature, and the differential tests that ran against it are deleted, so the
 Region store is the only voxel store and an entryless Micro-chunk is the only
 probe fallback. [0004](0004-sharded-world-map.md) records the deletion.
 
+Amended (simplification pass, 2026-12-14): the Region store, its packed Region
+index, the offset table, free lists and probe fallback are removed. The World
+stores one Micro-chunk per non-empty origin in a `BTreeMap`, and the renderer
+still packs Regions from Snapshots. The World storage claims here no longer
+apply. See
+[0026](0026-one-world-map-and-per-cell-simulation.md).
+
 ## Considered Options
 
 - **Keep the sharded map as the resident store**. Rejected: 19 to 39 bytes per

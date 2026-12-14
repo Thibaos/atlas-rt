@@ -1,30 +1,37 @@
-pub mod task;
-
 use anyhow::Context;
 use glam::{Mat4, Vec4, camera::lh::proj::vulkan::perspective};
 use std::sync::Arc;
+use tracing::error;
 
 use vulkano::{
     VulkanError,
-    image::{ImageFormatInfo, ImageLayout, ImageUsage, view::ImageView},
+    image::{Image, ImageFormatInfo, ImageLayout, ImageUsage, view::ImageView},
+    pipeline::{
+        PipelineShaderStageCreateInfo,
+        ray_tracing::{
+            RayTracingPipeline, RayTracingPipelineCreateInfo, RayTracingShaderGroupCreateInfo,
+            ShaderBindingTable,
+        },
+    },
     swapchain::{PresentMode, Surface, SurfaceInfo, Swapchain, SwapchainCreateInfo},
+    sync::{AccessFlags, PipelineStages},
 };
 use vulkano_taskgraph::{
-    Id, QueueFamilyType,
-    descriptor_set::{BindlessContext, StorageImageId},
+    Id, QueueFamilyType, Task, TaskContext, TaskResult,
+    command_buffer::RecordingCommandBuffer,
+    descriptor_set::StorageImageId,
     graph::{CompileInfo, ExecutableTaskGraph, ExecuteError, ResourceMap, TaskGraph},
     resource::{AccessTypes, ImageLayoutType, Resources},
 };
-use winit::{dpi::PhysicalSize, window::Window};
+use winit::window::Window;
 
 use crate::{
     render::{
-        context::{MIN_SWAPCHAIN_IMAGES, RenderContext},
-        pipeline::task::{
-            RegionRenderContext, RegionRenderTask, RenderMode, production_raygen,
-            scene_with_samples,
+        context::RenderContext,
+        region::{
+            queue::RendererInput,
+            residency::{RegionBindingsIds, RegionStore, pipeline_barrier},
         },
-        region::{queue::RendererInput, residency::RegionStore},
     },
     world::{World, diff::snapshot::emit_snapshots},
 };
@@ -32,6 +39,131 @@ use crate::{
 pub const DEFAULT_FOV: f32 = std::f32::consts::FRAC_PI_2;
 pub const PROJ_NEAR: f32 = 0.01;
 pub const PROJ_FAR: f32 = 10000.0;
+
+pub(crate) fn render_camera(view: Mat4, fov: f32, extent: [u32; 2]) -> production_raygen::Camera {
+    let aspect = extent[0] as f32 / extent[1] as f32;
+    let fov = if fov > 0.0 { fov } else { DEFAULT_FOV };
+    let proj = perspective(fov, aspect, PROJ_NEAR, PROJ_FAR);
+
+    production_raygen::Camera {
+        proj_inverse: proj.inverse().to_cols_array_2d(),
+        view_inverse: view.inverse().to_cols_array_2d(),
+    }
+}
+
+pub(crate) enum PassTarget<'a> {
+    Swapchain(Id<Swapchain>),
+    Delivery(&'a [Id<Image>]),
+}
+
+pub(crate) fn bindless_storage_image(
+    resources: &Resources,
+    image: &Arc<Image>,
+) -> anyhow::Result<StorageImageId> {
+    let view = ImageView::new_default(image)?;
+    let bcx = resources
+        .bindless_context()
+        .context("bindless context not found")?;
+
+    Ok(bcx
+        .global_set()
+        .add_storage_image(view, ImageLayout::General))
+}
+
+pub(crate) fn destroy_storage_images(gpu: &RenderContext, images: &[StorageImageId]) {
+    let mut batch = gpu.resources.create_deferred_batch();
+
+    for image in images {
+        batch.destroy_storage_image(*image);
+    }
+
+    batch.enqueue();
+}
+
+pub(crate) struct RenderCore {
+    pub task_graph: ExecutableTaskGraph<RegionRenderContext>,
+    pub region: RegionRenderContext,
+    pub store: RegionStore,
+    pub input: RendererInput,
+}
+
+impl RenderCore {
+    pub(crate) fn new(
+        gpu: &RenderContext,
+        store: RegionStore,
+        input: RendererInput,
+        mut graph: TaskGraph<RegionRenderContext>,
+        target: PassTarget<'_>,
+        initial_target: RenderTarget,
+        scene: production_raygen::Scene,
+    ) -> anyhow::Result<Self> {
+        let rt_pass = RegionRenderTask::new(gpu, &store)?;
+        let instance_buffer_id = store.bindings.instance_buffer;
+        let mut rt_node = graph.create_task_node("Render", QueueFamilyType::Graphics, rt_pass);
+        let read = AccessTypes::RAY_TRACING_SHADER_ACCELERATION_STRUCTURE_READ;
+        let write = AccessTypes::RAY_TRACING_SHADER_STORAGE_WRITE;
+        let layout = ImageLayoutType::General;
+
+        rt_node.buffer_access(instance_buffer_id, read);
+
+        let present = match &target {
+            PassTarget::Swapchain(swapchain_id) => {
+                rt_node.image_access(swapchain_id.current_image_id(), write, layout);
+
+                true
+            }
+            PassTarget::Delivery(virtual_slots) => {
+                for virtual_slot in *virtual_slots {
+                    rt_node.image_access(*virtual_slot, write, layout);
+                }
+
+                false
+            }
+        };
+
+        rt_node.build();
+
+        let task_graph = unsafe {
+            graph.compile(&CompileInfo {
+                queues: &[&gpu.graphics_queue],
+                present_queue: present.then_some(&gpu.graphics_queue),
+                flight_id: gpu.graphics_flight_id,
+                ..CompileInfo::default()
+            })
+        }?;
+
+        Ok(Self {
+            task_graph,
+            region: RegionRenderContext {
+                camera: render_camera(Mat4::IDENTITY, DEFAULT_FOV, [1, 1]),
+                scene,
+                target: initial_target,
+                delta_time: 0.0,
+                mode: RenderMode::default(),
+            },
+            store,
+            input,
+        })
+    }
+
+    pub(crate) fn begin_frame(
+        &mut self,
+        gpu: &RenderContext,
+        frame: &FrameInput,
+        extent: [u32; 2],
+    ) -> anyhow::Result<(bool, u64)> {
+        gpu.resources.flight(gpu.graphics_flight_id).wait_idle()?;
+
+        let report = self.store.rebuild(gpu, self.input.take_applied_packs()?)?;
+        let generation = self.input.take_applied_generation();
+
+        self.region.mode = frame.render_mode;
+        self.region.delta_time = frame.delta_time;
+        self.region.camera = render_camera(frame.view, frame.fov, extent);
+
+        Ok((report, generation))
+    }
+}
 
 pub struct FrameInput {
     pub view: Mat4,
@@ -48,100 +180,22 @@ pub struct FramePipeline {
     virtual_swapchain_id: Id<Swapchain>,
     swapchain_storage: Vec<StorageImageId>,
     recreate_swapchain: bool,
-    task_graph: ExecutableTaskGraph<RegionRenderContext>,
-    region: RegionRenderContext,
-    input: RendererInput,
-    store: RegionStore,
-}
-
-fn bindless_context(resources: &Resources) -> anyhow::Result<&BindlessContext> {
-    resources
-        .bindless_context()
-        .context("bindless context not found")
+    core: RenderCore,
 }
 
 fn swapchain_storage_views(
     resources: &Resources,
     swapchain_id: Id<Swapchain>,
 ) -> anyhow::Result<Vec<StorageImageId>> {
-    let bcx = bindless_context(resources)?;
-    let swapchain = resources.swapchain(swapchain_id);
-
-    swapchain
+    resources
+        .swapchain(swapchain_id)
         .images()
         .iter()
-        .map(|image| {
-            let view = ImageView::new_default(image)?;
-
-            Ok(bcx
-                .global_set()
-                .add_storage_image(view, ImageLayout::General))
-        })
+        .map(|image| bindless_storage_image(resources, image))
         .collect()
 }
 
-fn create_swapchain(
-    gpu: &RenderContext,
-    surface: &Arc<Surface>,
-    window_size: PhysicalSize<u32>,
-) -> anyhow::Result<Id<Swapchain>> {
-    let surface_capabilities = gpu
-        .device
-        .physical_device()
-        .surface_capabilities(surface, &SurfaceInfo::default())?;
-
-    let (image_format, image_color_space) = gpu
-        .device
-        .physical_device()
-        .surface_formats(surface, &SurfaceInfo::default())?
-        .into_iter()
-        .find(|(format, _)| {
-            gpu.device
-                .physical_device()
-                .image_format_properties(&ImageFormatInfo {
-                    format: *format,
-                    usage: ImageUsage::STORAGE | ImageUsage::COLOR_ATTACHMENT,
-                    ..ImageFormatInfo::default()
-                })
-                .is_ok_and(|i| i.is_some())
-        })
-        .context("no swapchain format supports storage and color attachment usage")?;
-
-    let swapchain_id = gpu.resources.create_swapchain(
-        surface,
-        &SwapchainCreateInfo {
-            present_mode: PresentMode::Immediate,
-            min_image_count: surface_capabilities
-                .min_image_count
-                .max(MIN_SWAPCHAIN_IMAGES),
-            image_format,
-            image_extent: window_size.into(),
-            image_usage: ImageUsage::STORAGE | ImageUsage::COLOR_ATTACHMENT,
-            image_color_space,
-            composite_alpha: surface_capabilities
-                .supported_composite_alpha
-                .into_iter()
-                .next()
-                .context("surface does not support composite alpha")?,
-            ..SwapchainCreateInfo::default()
-        },
-    )?;
-
-    Ok(swapchain_id)
-}
-
 impl FramePipeline {
-    /// # Errors
-    ///
-    /// Returns an error if:
-    ///   - `emit_snapshots` failed
-    ///   - Input `submit_batch` failed
-    ///   - `RegionStore::new` failed
-    ///   - `Surface::from_window` failed
-    ///   - `create_swapchain` failed
-    ///   - Swapchain storage view creation failed
-    ///   - Raygen shader loading failed
-    ///   - `RegionRenderTask::new` failed
     pub fn new(
         gpu: &RenderContext,
         window: Arc<Window>,
@@ -152,10 +206,49 @@ impl FramePipeline {
         let input = RendererInput::new()?;
         input.submit_batch(emit_snapshots(world)?)?;
 
-        let store = RegionStore::new(gpu, palette, &input)?;
+        let mut store = RegionStore::new_empty(gpu)?;
+        store.upload_palette(gpu, palette.map(|color| color.to_array()))?;
+        input.wait_until_idle()?;
+        let packs = input
+            .packed_regions()?
+            .into_iter()
+            .map(|region| (region.region_index, Some(region)))
+            .collect::<Vec<_>>();
+        store.rebuild(gpu, packs)?;
         let surface = Surface::from_window(&gpu.instance, &window)?;
-        let window_size = window.inner_size();
-        let swapchain_id = create_swapchain(gpu, &surface, window_size)?;
+        let physical = gpu.device.physical_device();
+        let surface_capabilities =
+            physical.surface_capabilities(&surface, &SurfaceInfo::default())?;
+        let (image_format, image_color_space) = physical
+            .surface_formats(&surface, &SurfaceInfo::default())?
+            .into_iter()
+            .find(|(format, _)| {
+                physical
+                    .image_format_properties(&ImageFormatInfo {
+                        format: *format,
+                        usage: ImageUsage::STORAGE | ImageUsage::COLOR_ATTACHMENT,
+                        ..ImageFormatInfo::default()
+                    })
+                    .is_ok_and(|i| i.is_some())
+            })
+            .context("no swapchain format supports storage and color attachment usage")?;
+        let swapchain_id = gpu.resources.create_swapchain(
+            &surface,
+            &SwapchainCreateInfo {
+                present_mode: PresentMode::Immediate,
+                min_image_count: surface_capabilities.min_image_count.max(3),
+                image_format,
+                image_extent: window.inner_size().into(),
+                image_usage: ImageUsage::STORAGE | ImageUsage::COLOR_ATTACHMENT,
+                image_color_space,
+                composite_alpha: surface_capabilities
+                    .supported_composite_alpha
+                    .into_iter()
+                    .next()
+                    .context("surface does not support composite alpha")?,
+                ..SwapchainCreateInfo::default()
+            },
+        )?;
 
         let mut task_graph = TaskGraph::new(&gpu.resources);
 
@@ -163,46 +256,21 @@ impl FramePipeline {
 
         let swapchain_storage = swapchain_storage_views(&gpu.resources, swapchain_id)?;
 
-        let raygen = unsafe { production_raygen::load(&gpu.device)? }
-            .entry_point("main")
-            .context("main entry point not found for raygen shader")?;
-
-        let rt_pass = RegionRenderTask::new(gpu, &store, Some(virtual_swapchain_id), &raygen)?;
-        let instance_buffer_id = rt_pass.instance_buffer_id();
-
-        let mut rt_node = task_graph.create_task_node("Render", QueueFamilyType::Graphics, rt_pass);
-        rt_node.image_access(
-            virtual_swapchain_id.current_image_id(),
-            AccessTypes::RAY_TRACING_SHADER_STORAGE_WRITE,
-            ImageLayoutType::General,
-        );
-        rt_node.buffer_access(
-            instance_buffer_id,
-            AccessTypes::RAY_TRACING_SHADER_ACCELERATION_STRUCTURE_READ,
-        );
-        rt_node.build();
-
-        let task_graph = unsafe {
-            task_graph.compile(&CompileInfo {
-                queues: &[&gpu.graphics_queue],
-                present_queue: Some(&gpu.graphics_queue),
-                flight_id: gpu.graphics_flight_id,
-                ..CompileInfo::default()
-            })
-        }?;
-
-        let region = RegionRenderContext {
-            camera: production_raygen::Camera {
-                proj_inverse: [[0.0; 4]; 4],
-                view_inverse: [[0.0; 4]; 4],
+        let core = RenderCore::new(
+            gpu,
+            store,
+            input,
+            task_graph,
+            PassTarget::Swapchain(virtual_swapchain_id),
+            RenderTarget::Swapchain {
+                id: virtual_swapchain_id,
+                storage: swapchain_storage.clone(),
             },
-            scene: scene_with_samples(ao_samples),
-            swapchain_storage_image_ids: swapchain_storage.clone(),
-            color_image_id: StorageImageId::INVALID,
-            delta_time: 0.0,
-            mode: RenderMode::default(),
-            render_extent: [0, 0],
-        };
+            production_raygen::Scene {
+                ao_samples,
+                ..default_scene()
+            },
+        )?;
 
         Ok(Self {
             window,
@@ -210,104 +278,48 @@ impl FramePipeline {
             virtual_swapchain_id,
             swapchain_storage,
             recreate_swapchain: false,
-            task_graph,
-            region,
-            input,
-            store,
+            core,
         })
     }
 
-    /// The queue to submit batches to. A submit only enqueues; the renderer
-    /// takes delivery of the batch inside `run_frame`.
     pub const fn input(&self) -> &RendererInput {
-        &self.input
+        &self.core.input
     }
 
-    /// How many batches the input worker has taken delivery of, read outside
-    /// `run_frame`. The count is monotonic and advances on the worker, not on
-    /// the frame that uploads the regions. A caller records it when it submits
-    /// and reads it again on a later frame: a higher count means that frame
-    /// uploads everything the worker had taken, which includes the batch.
-    pub fn applied_generation(&self) -> u64 {
-        self.input.take_applied_generation()
-    }
-
-    fn recreate_if_needed(&mut self, gpu: &RenderContext, extent: [u32; 2]) -> anyhow::Result<()> {
-        if !self.recreate_swapchain {
-            return Ok(());
-        }
-
-        self.swapchain_id = gpu
-            .resources
-            .recreate_swapchain(self.swapchain_id, |create_info| SwapchainCreateInfo {
-                image_extent: extent,
-                ..create_info.clone()
-            })?;
-
-        let mut batch = gpu.resources.create_deferred_batch();
-
-        for storage_id in &self.swapchain_storage {
-            batch.destroy_storage_image(*storage_id);
-        }
-
-        batch.enqueue();
-
-        self.swapchain_storage = swapchain_storage_views(&gpu.resources, self.swapchain_id)?;
-        self.region
-            .swapchain_storage_image_ids
-            .clone_from(&self.swapchain_storage);
-
-        self.recreate_swapchain = false;
-
-        Ok(())
-    }
-
-    /// # Errors
-    ///
-    /// Returns an error if flight waiting or frame execution failed
     pub fn run_frame(&mut self, gpu: &RenderContext, input: &FrameInput) -> anyhow::Result<()> {
         self.recreate_swapchain |= input.resized;
 
         let extent = input.extent;
-        let plan = frame_plan(self.recreate_swapchain, extent[0], extent[1]);
-
-        if plan.recreate {
-            self.recreate_if_needed(gpu, extent)?;
-        }
-
-        if !plan.execute {
+        if extent[0] == 0 || extent[1] == 0 {
             return Ok(());
         }
 
-        gpu.resources.flight(gpu.graphics_flight_id).wait_idle()?;
+        if self.recreate_swapchain {
+            self.swapchain_id =
+                gpu.resources
+                    .recreate_swapchain(self.swapchain_id, |create_info| SwapchainCreateInfo {
+                        image_extent: extent,
+                        ..create_info.clone()
+                    })?;
+            destroy_storage_images(gpu, &self.swapchain_storage);
+            self.swapchain_storage = swapchain_storage_views(&gpu.resources, self.swapchain_id)?;
+            if let RenderTarget::Swapchain { storage, .. } = &mut self.core.region.target {
+                storage.clone_from(&self.swapchain_storage);
+            }
+            self.recreate_swapchain = false;
+        }
 
-        self.store.apply(gpu, &self.input)?;
+        let _ = self.core.begin_frame(gpu, input, extent)?;
 
-        self.region.mode = input.render_mode;
-
-        let aspect = extent[0] as f32 / extent[1] as f32;
-        let proj = perspective(input.fov, aspect, PROJ_NEAR, PROJ_FAR);
-        self.region.camera = production_raygen::Camera {
-            proj_inverse: proj.inverse().to_cols_array_2d(),
-            view_inverse: input.view.inverse().to_cols_array_2d(),
-        };
-
-        self.region.delta_time = input.delta_time;
-
-        self.execute()?;
-
-        Ok(())
-    }
-
-    fn execute(&mut self) -> anyhow::Result<()> {
-        let mut map = ResourceMap::new(&self.task_graph)?;
+        let mut map = ResourceMap::new(&self.core.task_graph)?;
         map.insert(self.virtual_swapchain_id, self.swapchain_id)?;
 
         let window = self.window.clone();
 
         let result = unsafe {
-            self.task_graph
-                .execute(map, &self.region, move || window.pre_present_notify())
+            self.core
+                .task_graph
+                .execute(map, &self.core.region, move || window.pre_present_notify())
         };
 
         if let Err(ExecuteError::Swapchain {
@@ -325,62 +337,230 @@ impl FramePipeline {
     }
 }
 
-struct FramePlan {
-    recreate: bool,
-    execute: bool,
+macro_rules! shader_entry {
+    ($gpu:expr, $module:ident, $name:literal) => {
+        unsafe { $module::load(&$gpu.device)? }
+            .entry_point("main")
+            .context(concat!("main entry point not found for ", $name))?
+    };
 }
 
-const fn frame_plan(recreate_requested: bool, width: u32, height: u32) -> FramePlan {
-    let drawable = width > 0 && height > 0;
+macro_rules! shader_modules {
+    ($($name:ident, $ty:literal, $path:literal $(, $define:literal)?);* $(;)?) => {
+        $(
+            pub mod $name {
+                vulkano_shaders::shader! {
+                    root_path_env: "CARGO_MANIFEST_DIR",
+                    ty: $ty,
+                    path: $path,
+                    $(define: [($define, "1")],)?
+                    vulkan_version: "1.3"
+                }
+            }
+        )*
+    };
+}
 
-    FramePlan {
-        recreate: drawable && recreate_requested,
-        execute: drawable,
+shader_modules! {
+    production_raygen, "raygen", "shaders/production.rgen";
+    intersect, "intersection", "shaders/voxel/intersect.rint";
+    skip_transparent_intersect, "intersection", "shaders/voxel/intersect.rint", "SKIP_TRANSPARENT";
+    miss, "miss", "shaders/miss.rmiss";
+    closest_hit, "closesthit", "shaders/voxel/closest_hit.rchit";
+    shadow_hit, "closesthit", "shaders/voxel/shadow_hit.rchit";
+    hull_intersect, "intersection", "shaders/hull/intersect.rint";
+}
+
+#[cfg(debug_assertions)]
+pub mod hull_closest_hit {
+    vulkano_shaders::shader! {
+        root_path_env: "CARGO_MANIFEST_DIR",
+        ty: "closesthit",
+        path: "shaders/hull/closest_hit.rchit",
+        vulkan_version: "1.3"
     }
 }
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum RenderMode {
+    #[default]
+    Voxel = 0,
+    Hull = 1,
+    Normal = 2,
+}
+
+pub enum RenderTarget {
+    Delivery {
+        image: StorageImageId,
+        extent: [u32; 3],
+    },
+    Swapchain {
+        id: Id<Swapchain>,
+        storage: Vec<StorageImageId>,
+    },
+}
+
+pub struct RegionRenderContext {
+    pub camera: production_raygen::Camera,
+    pub scene: production_raygen::Scene,
+    pub target: RenderTarget,
+    pub delta_time: f32,
+    pub mode: RenderMode,
+}
+
+pub struct RegionRenderTask {
+    bindings: RegionBindingsIds,
+    shader_binding_table: ShaderBindingTable,
+    pipeline: Arc<RayTracingPipeline>,
+}
+
+impl RegionRenderTask {
+    pub fn new(gpu: &RenderContext, store: &RegionStore) -> anyhow::Result<Self> {
+        let bcx = gpu
+            .resources
+            .bindless_context()
+            .context("bindless context not found")?;
+
+        let mut entries = vec![
+            shader_entry!(gpu, production_raygen, "raygen shader"),
+            shader_entry!(gpu, miss, "miss shader"),
+            shader_entry!(gpu, intersect, "intersect shader"),
+            shader_entry!(
+                gpu,
+                skip_transparent_intersect,
+                "skip-transparent intersect shader"
+            ),
+            shader_entry!(gpu, closest_hit, "closest hit shader"),
+            shader_entry!(gpu, shadow_hit, "shadow hit shader"),
+        ];
+
+        #[cfg(debug_assertions)]
+        entries.extend([
+            shader_entry!(gpu, hull_intersect, "hull intersection shader"),
+            shader_entry!(gpu, hull_closest_hit, "hull closest hit shader"),
+        ]);
+
+        let stages: Vec<_> = entries
+            .iter()
+            .map(PipelineShaderStageCreateInfo::new)
+            .collect();
+
+        let procedural = |intersection_shader, closest_hit_shader| {
+            RayTracingShaderGroupCreateInfo::ProceduralHit {
+                closest_hit_shader: Some(closest_hit_shader),
+                any_hit_shader: None,
+                intersection_shader,
+            }
+        };
+
+        let mut groups = vec![
+            RayTracingShaderGroupCreateInfo::General { general_shader: 0 },
+            RayTracingShaderGroupCreateInfo::General { general_shader: 1 },
+            procedural(2, 4),
+            procedural(3, 5),
+            procedural(3, 4),
+        ];
+
+        #[cfg(debug_assertions)]
+        groups.push(procedural(6, 7));
+
+        let layout = bcx.pipeline_layout_from_stages(&stages)?;
+
+        let pipeline = RayTracingPipeline::new(
+            &gpu.device,
+            None,
+            &RayTracingPipelineCreateInfo {
+                stages: &stages,
+                groups: &groups,
+                max_pipeline_ray_recursion_depth: 1,
+                ..RayTracingPipelineCreateInfo::new(&layout)
+            },
+        )?;
+        let shader_binding_table = ShaderBindingTable::new(&gpu.memory_allocator, &pipeline)?;
+
+        Ok(Self {
+            bindings: store.bindings,
+            shader_binding_table,
+            pipeline,
+        })
+    }
+}
+
+pub const DEFAULT_AO_SAMPLES: u32 = 4;
 
 #[must_use]
-pub const fn next_render_mode(mode: RenderMode) -> RenderMode {
-    match mode {
-        RenderMode::Voxel => RenderMode::Hull,
-        RenderMode::Hull => RenderMode::Normal,
-        RenderMode::Normal => RenderMode::Voxel,
+pub const fn default_scene() -> production_raygen::Scene {
+    production_raygen::Scene {
+        sky_knots: [0.15, 0.6, 1.2, 0.0],
+        ao_samples: DEFAULT_AO_SAMPLES,
+        ao_radius: 8.0,
+        ao_floor: 0.1,
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+impl Task for RegionRenderTask {
+    type World = RegionRenderContext;
 
-    #[test]
-    fn recreate_plans_a_recreate() {
-        let plan = frame_plan(true, 1920, 1080);
+    unsafe fn execute(
+        &self,
+        cbf: &mut RecordingCommandBuffer<'_>,
+        tcx: &mut TaskContext<'_>,
+        rcx: &Self::World,
+    ) -> TaskResult {
+        let target = match &rcx.target {
+            RenderTarget::Delivery { image, extent } => Some((*image, *extent)),
+            RenderTarget::Swapchain { id, storage } => (|| {
+                let swapchain = tcx.swapchain(*id);
+                let image_index = swapchain.current_image_index()?;
+                let image_index = usize::try_from(image_index).ok()?;
+                let extent = swapchain.images().first()?.extent();
+                Some((*storage.get(image_index)?, extent))
+            })(),
+        };
+        let Some((image_id, extent)) = target else {
+            error!("render target has no drawable image");
 
-        assert!(plan.recreate);
-        assert!(plan.execute);
+            return Ok(());
+        };
+
+        unsafe {
+            cbf.update_buffer(self.bindings.camera_buffer, 0, &rcx.camera);
+            cbf.update_buffer(self.bindings.scene_buffer, 0, &rcx.scene);
+            pipeline_barrier(
+                cbf,
+                AccessFlags::TRANSFER_WRITE
+                    | AccessFlags::HOST_WRITE
+                    | AccessFlags::ACCELERATION_STRUCTURE_WRITE,
+                AccessFlags::SHADER_READ
+                    | AccessFlags::SHADER_STORAGE_READ
+                    | AccessFlags::ACCELERATION_STRUCTURE_READ,
+                PipelineStages::ALL_TRANSFER
+                    | PipelineStages::HOST
+                    | PipelineStages::ACCELERATION_STRUCTURE_BUILD,
+                PipelineStages::RAY_TRACING_SHADER,
+            );
+            cbf.push_constants(
+                self.pipeline.layout(),
+                0,
+                &production_raygen::RegionPushConstants {
+                    image_id,
+                    acceleration_structure_id: self.bindings.acceleration_structure,
+                    camera_buffer_id: self.bindings.camera_storage,
+                    palette_buffer_id: self.bindings.palette_storage,
+                    scene_buffer_id: self.bindings.scene_storage,
+                    region_table_buffer_id: self.bindings.region_table_storage,
+                    aabb_table_buffer_id: self.bindings.aabb_table_storage,
+                    mode: rcx.mode as u32,
+                },
+            );
+            cbf.bind_pipeline(&self.pipeline);
+            cbf.trace_rays(self.shader_binding_table.addresses(), extent);
+        }
+
+        Ok(())
     }
+}
 
-    #[test]
-    fn zero_extent_skips_the_frame_including_recreate() {
-        let plan = frame_plan(true, 0, 1080);
-
-        assert!(!plan.recreate);
-        assert!(!plan.execute);
-    }
-
-    #[test]
-    fn ordinary_frame_executes_without_recreate() {
-        let plan = frame_plan(false, 1920, 1080);
-
-        assert!(!plan.recreate);
-        assert!(plan.execute);
-    }
-
-    #[cfg(debug_assertions)]
-    #[test]
-    fn mode_cycle_returns_to_voxel() {
-        assert_eq!(next_render_mode(RenderMode::Voxel), RenderMode::Hull);
-        assert_eq!(next_render_mode(RenderMode::Hull), RenderMode::Normal);
-        assert_eq!(next_render_mode(RenderMode::Normal), RenderMode::Voxel);
-    }
+pub mod task {
+    pub use super::{DEFAULT_AO_SAMPLES, RenderMode};
 }

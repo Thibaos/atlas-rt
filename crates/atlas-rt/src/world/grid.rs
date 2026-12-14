@@ -1,4 +1,4 @@
-use glam::{IVec3, UVec3};
+use glam::IVec3;
 
 pub const MICRO_CHUNK_LENGTH: u32 = 8;
 pub const REGION_LENGTH: u32 = 256;
@@ -7,39 +7,29 @@ pub const LATTICE_HALF_EXTENT: u32 = REGION_HALF_EXTENT * REGION_LENGTH;
 pub const LATTICE_EXTENT: u32 = 2 * LATTICE_HALF_EXTENT;
 
 const REGION_SIDE: usize = 2 * REGION_HALF_EXTENT as usize;
+const LATTICE_MIN: IVec3 = IVec3::splat(-(LATTICE_HALF_EXTENT as i32));
+const LATTICE_MAX: IVec3 = IVec3::splat(LATTICE_HALF_EXTENT as i32);
+const REGION_MIN: IVec3 = IVec3::splat(-(REGION_HALF_EXTENT as i32));
+const REGION_MAX: IVec3 = IVec3::splat(REGION_HALF_EXTENT as i32);
 
-/// The Region slots in the World's flat table, one per region id.
 pub const REGION_COUNT: usize = REGION_SIDE * REGION_SIDE * REGION_SIDE;
 
-#[must_use]
 pub fn grid_index(global: IVec3, edge: u32) -> IVec3 {
     global.div_euclid(IVec3::splat(edge.cast_signed()))
 }
 
-#[must_use]
 pub fn grid_origin(global: IVec3, edge: u32) -> IVec3 {
-    grid_index(global, edge).saturating_mul(IVec3::splat(edge.cast_signed()))
+    grid_index(global, edge) * IVec3::splat(edge.cast_signed())
 }
 
-/// How many Micro-chunk origins a span of `span` cells covers, rounded up.
-#[must_use]
 pub fn chunks_across(span: i32) -> usize {
-    let edge = MICRO_CHUNK_LENGTH.cast_signed();
-    let edge_span = edge.saturating_sub(1);
-
-    usize::try_from(span.saturating_add(edge_span).div_euclid(edge)).unwrap_or(0)
+    (span.max(0) as usize).div_ceil(MICRO_CHUNK_LENGTH as usize)
 }
 
-#[must_use]
 pub fn in_lattice(global: IVec3) -> bool {
-    let half = IVec3::splat(LATTICE_HALF_EXTENT.cast_signed());
-
-    global.cmpge(half.saturating_mul(IVec3::splat(-1))).all() && global.cmplt(half).all()
+    global.cmpge(LATTICE_MIN).all() && global.cmplt(LATTICE_MAX).all()
 }
 
-/// # Panics
-///
-/// Panics if `global` is outside the lattice.
 pub(crate) fn assert_in_lattice(global: IVec3) {
     assert!(
         in_lattice(global),
@@ -47,19 +37,10 @@ pub(crate) fn assert_in_lattice(global: IVec3) {
     );
 }
 
-#[must_use]
 pub fn region_index_in_lattice(region_index: IVec3) -> bool {
-    let half = IVec3::splat(REGION_HALF_EXTENT.cast_signed());
-
-    region_index
-        .cmpge(half.saturating_mul(IVec3::splat(-1)))
-        .all()
-        && region_index.cmplt(half).all()
+    region_index.cmpge(REGION_MIN).all() && region_index.cmplt(REGION_MAX).all()
 }
 
-/// # Panics
-///
-/// Panics if `region_index` is out of bounds
 pub fn assert_region_index_in_lattice(region_index: IVec3) {
     assert!(
         region_index_in_lattice(region_index),
@@ -67,31 +48,23 @@ pub fn assert_region_index_in_lattice(region_index: IVec3) {
     );
 }
 
-#[must_use]
 pub fn region_id(region_index: IVec3) -> u32 {
     assert_region_index_in_lattice(region_index);
-    let UVec3 { x, y, z } = region_index.as_uvec3();
+    let [x, y, z] = [
+        region_index.x + REGION_HALF_EXTENT as i32,
+        region_index.y + REGION_HALF_EXTENT as i32,
+        region_index.z + REGION_HALF_EXTENT as i32,
+    ];
 
-    (((x.wrapping_add(REGION_HALF_EXTENT)) & 0xF) << 8)
-        | ((y.wrapping_add(REGION_HALF_EXTENT) & 0xF) << 4)
-        | (z.wrapping_add(REGION_HALF_EXTENT) & 0xF)
+    ((x as u32) << 8) | ((y as u32) << 4) | z as u32
 }
 
-#[must_use]
 pub fn region_index_of(global_coords: IVec3) -> IVec3 {
     grid_index(global_coords, REGION_LENGTH)
 }
 
-/// The inverse of [`region_id`].
-#[must_use]
 pub fn region_index_from_id(id: u32) -> IVec3 {
-    let axis = |shift: u32| {
-        let biased = (id >> shift) & 0xF;
-
-        i32::try_from(biased)
-            .unwrap_or(0)
-            .wrapping_sub(REGION_HALF_EXTENT.cast_signed())
-    };
+    let axis = |shift: u32| ((id >> shift) & 0xF) as i32 - REGION_HALF_EXTENT as i32;
 
     IVec3::new(axis(8), axis(4), axis(0))
 }

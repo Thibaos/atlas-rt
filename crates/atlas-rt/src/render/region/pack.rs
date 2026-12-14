@@ -1,13 +1,12 @@
-use anyhow::{Context, bail};
-use glam::{IVec3, UVec3};
+use anyhow::Context;
+use glam::IVec3;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use vulkano::acceleration_structure::AabbPositions;
 
 use crate::world::{
     diff::snapshot::MicroChunkSnapshot,
-    grid::{MICRO_CHUNK_LENGTH, REGION_HALF_EXTENT, REGION_LENGTH, region_id, region_index_of},
-    micro::{self, MICRO_BYTES},
+    grid::{MICRO_CHUNK_LENGTH, REGION_HALF_EXTENT, REGION_LENGTH, region_index_of},
 };
 
 pub const MC_PER_REGION_SIDE: usize = (REGION_LENGTH / MICRO_CHUNK_LENGTH) as usize;
@@ -19,27 +18,10 @@ pub const REGION_COUNT: usize = (2 * REGION_HALF_EXTENT as usize).pow(3);
 
 pub struct RegionData {
     pub region_index: IVec3,
-    #[cfg(test)]
-    pub offset_table: Vec<u32>,
     pub blocks: Vec<u8>,
     pub aabbs: Vec<AabbPositions>,
 }
 
-impl RegionData {
-    #[must_use]
-    pub fn region_id(&self) -> u32 {
-        region_id(self.region_index)
-    }
-
-    #[cfg(test)]
-    pub fn origin(&self) -> IVec3 {
-        self.region_index * i32::try_from(REGION_LENGTH).unwrap()
-    }
-}
-
-/// # Errors
-///
-/// Returns an error if `pack_region`
 pub fn pack_regions(snapshots: &[MicroChunkSnapshot]) -> anyhow::Result<Vec<RegionData>> {
     let mut by_region: FxHashMap<IVec3, Vec<&MicroChunkSnapshot>> = FxHashMap::default();
 
@@ -52,84 +34,38 @@ pub fn pack_regions(snapshots: &[MicroChunkSnapshot]) -> anyhow::Result<Vec<Regi
 
     let mut regions: Vec<RegionData> = by_region
         .into_par_iter()
-        .map(|(region_index, region_snapshots)| {
-            pack_region(region_index, &region_snapshots)
-                .with_context(|| format!("failed to pack region {region_index}"))
-        })
+        .map(|(region_index, region_snapshots)| pack_region(region_index, &region_snapshots))
         .collect::<anyhow::Result<Vec<_>>>()?;
 
-    regions.sort_unstable_by_key(RegionData::region_id);
+    regions.sort_unstable_by_key(|region| region.region_index.to_array());
 
     Ok(regions)
 }
 
-/// # Errors
-///
-/// Returns an error if any snapshot is out of the region
 pub fn pack_region(
     region_index: IVec3,
     snapshots: &[&MicroChunkSnapshot],
 ) -> anyhow::Result<RegionData> {
-    let region_origin = region_index.saturating_mul(UVec3::splat(REGION_LENGTH).as_ivec3());
+    let region_origin = region_index * REGION_LENGTH as i32;
 
-    let mut offset_table = vec![OFFSET_SENTINEL; MICRO_CHUNKS_PER_REGION];
-    let mut blocks: Vec<u8> = Vec::with_capacity(OFFSET_TABLE_SIZE);
-
-    for slot in &offset_table {
-        blocks.extend_from_slice(&slot.to_le_bytes());
-    }
+    let mut blocks = vec![0xFF; OFFSET_TABLE_SIZE];
 
     let mut aabbs = Vec::with_capacity(snapshots.len());
 
     let mut ordered = snapshots.to_vec();
     ordered.sort_unstable_by_key(|s| s.global_coords.to_array());
+    let side = MC_PER_REGION_SIDE as i32;
 
     for snapshot in ordered {
-        let mc_local_origin = snapshot
-            .global_coords
-            .checked_sub(region_origin)
-            .with_context(|| {
-                format!(
-                    "snapshot {} outside region {region_index}",
-                    snapshot.global_coords
-                )
-            })?;
+        let mc_local_origin = snapshot.global_coords - region_origin;
 
-        debug_assert!(
-            mc_local_origin.cmpge(IVec3::ZERO).all()
-                && mc_local_origin
-                    .cmplt(UVec3::splat(REGION_LENGTH).as_ivec3())
-                    .all(),
-            "snapshot {} outside region {region_index}",
-            snapshot.global_coords
-        );
+        let mc = mc_local_origin / MICRO_CHUNK_LENGTH as i32;
+        let mc_index = ((mc.z * side + mc.y) * side + mc.x) as usize;
 
-        let mc = mc_local_origin
-            .checked_div(UVec3::splat(MICRO_CHUNK_LENGTH).as_ivec3())
-            .context("MICRO_CHUNK_LENGTH is zero")?;
+        let block_offset = blocks.len() as u32;
 
-        let side = i32::try_from(MC_PER_REGION_SIDE)?;
-        let mc_index = usize::try_from(
-            (mc.z.saturating_mul(side).saturating_add(mc.y))
-                .saturating_mul(side)
-                .saturating_add(mc.x),
-        )?;
-
-        let block_offset = u32::try_from(blocks.len())?;
-        debug_assert_eq!(block_offset % 8, 0);
-
-        let offset = offset_table
-            .get_mut(mc_index)
-            .with_context(|| format!("offset table slot {mc_index} out of range"))?;
-        debug_assert_eq!(offset, &OFFSET_SENTINEL);
-
-        *offset = block_offset;
-
-        let block = blocks
-            .get_mut(4usize.strict_mul(mc_index)..4usize.strict_mul(mc_index).strict_add(4))
-            .with_context(|| format!("block offset slot {mc_index} out of range"))?;
-        block.copy_from_slice(&block_offset.to_le_bytes());
-        debug_assert_eq!(snapshot.chunk.materials().len(), snapshot.occupied_count());
+        let header = 4 * mc_index;
+        blocks[header..header + 4].copy_from_slice(&block_offset.to_le_bytes());
 
         blocks.extend_from_slice(snapshot.chunk.mask());
         blocks.extend_from_slice(snapshot.chunk.materials());
@@ -138,12 +74,16 @@ pub fn pack_region(
             blocks.push(0);
         }
 
-        let (min_cell, max_cell) = occupied_cell_bounds(snapshot.chunk.mask())?;
+        let mut voxels = snapshot.chunk.voxels(IVec3::ZERO).map(|(cell, _)| cell);
+        let first = voxels
+            .next()
+            .context("packed an empty snapshot as a hull")?;
+        let (min_cell, max_cell) = voxels.fold((first, first), |(min, max), cell| {
+            (min.min(cell), max.max(cell))
+        });
 
-        let min = mc_local_origin.saturating_add(min_cell);
-        let max = mc_local_origin
-            .saturating_add(max_cell)
-            .saturating_add(IVec3::ONE);
+        let min = mc_local_origin + min_cell;
+        let max = mc_local_origin + max_cell + IVec3::ONE;
 
         aabbs.push(AabbPositions {
             min: min.as_vec3().to_array(),
@@ -153,27 +93,28 @@ pub fn pack_region(
 
     Ok(RegionData {
         region_index,
-        #[cfg(test)]
-        offset_table,
         blocks,
         aabbs,
     })
 }
 
-fn occupied_cell_bounds(mask: &[u8; MICRO_BYTES]) -> anyhow::Result<(IVec3, IVec3)> {
-    let Some(bounds) = micro::bounds(mask) else {
-        bail!("packed an empty snapshot as a hull");
-    };
-
-    Ok(bounds)
-}
-
 #[cfg(test)]
 mod tests {
-    use crate::world::micro::MicroChunk;
-    use crate::world::{World, diff::snapshot::emit_snapshots};
+    use crate::world::micro::{MICRO_BYTES, MicroChunk};
+    use crate::world::{
+        World,
+        diff::snapshot::{MicroChunkSnapshot, emit_snapshots},
+        grid::region_id,
+    };
 
     use super::*;
+
+    fn offsets(region: &RegionData) -> Vec<u32> {
+        region.blocks[..OFFSET_TABLE_SIZE]
+            .chunks_exact(4)
+            .map(|chunk| u32::from_le_bytes(chunk.try_into().unwrap()))
+            .collect()
+    }
 
     #[test]
     fn packs_across_region_boundary() {
@@ -190,9 +131,6 @@ mod tests {
 
         assert_eq!(regions[1].aabbs[0].min, [0.0, 0.0, 0.0]);
         assert_eq!(regions[1].aabbs[0].max, [1.0, 1.0, 1.0]);
-
-        assert_eq!(regions[0].origin(), IVec3::ZERO);
-        assert_eq!(regions[1].origin(), IVec3::new(256, 0, 0));
 
         assert_eq!(regions[0].aabbs[0].min, [255.0, 0.0, 0.0]);
         assert_eq!(regions[0].aabbs[0].max, [256.0, 1.0, 1.0]);
@@ -224,19 +162,20 @@ mod tests {
         assert_eq!(regions.len(), 1);
         let region = &regions[0];
 
-        assert_eq!(region.offset_table.len(), MICRO_CHUNKS_PER_REGION);
+        let offset_table = offsets(region);
+        assert_eq!(offset_table.len(), MICRO_CHUNKS_PER_REGION);
         assert_eq!(region.blocks.len() % 8, 0);
         assert_eq!(region.aabbs.len(), 4);
 
-        let slot0 = region.offset_table[0];
+        let slot0 = offset_table[0];
         assert_ne!(slot0, OFFSET_SENTINEL);
         assert_eq!(slot0 % 8, 0);
         assert_eq!(slot0, OFFSET_TABLE_SIZE as u32);
 
-        assert_ne!(region.offset_table[1], OFFSET_SENTINEL);
-        assert_ne!(region.offset_table[32], OFFSET_SENTINEL);
-        assert_ne!(region.offset_table[1024], OFFSET_SENTINEL);
-        assert_eq!(region.offset_table[1000], OFFSET_SENTINEL);
+        assert_ne!(offset_table[1], OFFSET_SENTINEL);
+        assert_ne!(offset_table[32], OFFSET_SENTINEL);
+        assert_ne!(offset_table[1024], OFFSET_SENTINEL);
+        assert_eq!(offset_table[1000], OFFSET_SENTINEL);
 
         let block = &region.blocks[slot0 as usize..];
         assert_eq!(block[0] & 1, 1);
@@ -299,8 +238,7 @@ mod tests {
             let mut wanted = expected[&region.region_index].clone();
             wanted.sort_unstable();
 
-            let ordinals: Vec<usize> = region
-                .offset_table
+            let ordinals: Vec<usize> = offsets(region)
                 .iter()
                 .enumerate()
                 .filter_map(|(ordinal, offset)| (*offset != OFFSET_SENTINEL).then_some(ordinal))
@@ -317,8 +255,9 @@ mod tests {
     }
 
     #[test]
-    fn occupied_cell_bounds_rejects_a_zero_mask_as_a_hull() {
-        let Err(error) = occupied_cell_bounds(&[0u8; MICRO_BYTES]) else {
+    fn emptied_snapshot_rejects_a_zero_mask_as_a_hull() {
+        let snapshot = MicroChunkSnapshot::cleared(IVec3::ZERO);
+        let Err(error) = pack_region(IVec3::ZERO, &[&snapshot]) else {
             panic!("a zero mask has no hull");
         };
 

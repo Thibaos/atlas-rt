@@ -37,6 +37,13 @@ longer holds two copies of the World. That is the largest single memory win of
 the change and the reason the load stage no longer needs a pre-write reserve
 sized from the in-lattice attempt count.
 
+Amended (simplification pass, 2026-12-14): the Region store is removed and the
+World's resident storage is one `BTreeMap` keyed by Micro-chunk origin, so
+parallel load routing by Region and its lock-free staging no longer exist.
+Loading writes serial into the map. The sharding decision recorded here is
+historical only. See
+[0026](0026-one-world-map-and-per-cell-simulation.md).
+
 ## Considered Options
 
 - **Keep serial insertion**. Rejected: 5.4s of world_new on bistro, and the

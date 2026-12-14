@@ -25,5 +25,4 @@ layout(push_constant) uniform RegionPushConstants {
     StorageBufferId region_table_buffer_id;
     StorageBufferId aabb_table_buffer_id;
     uint mode;
-    StorageImageId color_image_id;
 };

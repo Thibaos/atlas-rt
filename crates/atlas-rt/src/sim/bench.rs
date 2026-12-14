@@ -1,31 +1,10 @@
-//! Timings and regression budgets for the simulation's per-tick work.
-//!
-//! `snapshot_fold_timings`, release, Windows, 2026-10-04, AMD Ryzen 7 9800X3D:
-//! one tick's snapshot fold at the full-lattice scale, about 1M snapshots over
-//! half as many Micro-chunks, so half the folds are the last write on a chunk
-//! already in the batch. Issue 08 measured the linear scan this replaced at
-//! 470.9 s and the map at 21.9 ms over its own 987k snapshots.
-//!
-//! | snapshots | chunks  | fold   | budget |
-//! | --------- | ------- | ------ | ------ |
-//! | 1,048,576 | 524,288 | 84.1ms | 250 ms |
-//!
-//! The budget is the measured figure with headroom for run-to-run variance.
-//! The fold is linear in the snapshots, so the budget only has to separate it
-//! from the quadratic scan it replaced: any long tick now stays in the
-//! hundreds of milliseconds rather than the minutes.
-//!
-//! `generation_first_tick_timings` drives a generated surface's own granular
-//! queue and reports the grains, the moves and the settle. It
-//! sits here because counting moves needs the drain, and the World job's push
-//! carries tick timings and Snapshots rather than the edits a tick produced.
-
 use std::time::{Duration, Instant};
 
 use glam::IVec3;
 
 use crate::world::World;
 use crate::world::diff::batch::TrackedCoords;
+use crate::world::diff::edit::edit_world;
 use crate::world::diff::snapshot::{MicroChunkSnapshot, emit_snapshots};
 use crate::world::generation::{GenerationParams, generate};
 use crate::world::grid::MICRO_CHUNK_LENGTH;
@@ -34,9 +13,8 @@ use crate::world::material::PhysicalMaterialTable;
 use crate::world::micro::MicroChunk;
 
 use super::ParityPolicy;
-use super::commit::{REWRITE_THRESHOLD, commit_drain};
 use super::physics::queue::UpdateQueue;
-use super::physics::rules::{DrainPolicy, drain};
+use super::physics::rules::drain;
 use super::runtime::SnapshotFold;
 
 const FOLD_BUDGET: Duration = Duration::from_millis(250);
@@ -95,7 +73,7 @@ fn snapshot_fold_timings() {
     let elapsed = started.elapsed();
 
     assert_eq!(
-        fold.into_vec().len(),
+        fold.merged.len(),
         FOLD_CHUNKS,
         "each Micro-chunk reaches the renderer once"
     );
@@ -112,11 +90,8 @@ fn snapshot_fold_timings() {
 const SURFACE_SEED: u64 = 0x5EED_1234;
 const SURFACE_EXTENTS: [i32; 4] = [512, 1024, 2048, 4096];
 
-/// Caps the settle, so a surface that never empties its queue cannot hold the
-/// bench.
 const SETTLE_TICKS: usize = 20_000;
 
-/// One generated surface's grains, its first tick's moves, and its settle.
 struct SurfaceRun {
     extent: i32,
     voxels: usize,
@@ -127,46 +102,27 @@ struct SurfaceRun {
     settle: Duration,
 }
 
-/// One tick of the runtime's own commit path: `drain` produces the moves,
-/// the commit writes the chunks that served enough of them whole, and the
-/// batch's tracked set carries on. An empty batch commits nothing, as
-/// `Runtime::commit` does. Returns how many cells moved.
 fn commit_tick(
     world: &mut World,
     table: &PhysicalMaterialTable,
     queue: &mut UpdateQueue,
     tracked: &mut TrackedCoords,
 ) -> usize {
-    let drained = drain(
-        world,
-        table,
-        queue,
-        ParityPolicy::Alternate,
-        DrainPolicy::PerCell,
-    );
-    let moves = drained.edits.len() / 2;
+    let (edits, _) = drain(world, table, queue, ParityPolicy::Alternate);
+    let moves = edits.len() / 2;
 
-    if drained.edits.is_empty() {
+    if edits.is_empty() {
         return 0;
     }
 
-    let batch = commit_drain(
-        world,
-        &drained.edits,
-        &drained.overlay,
-        REWRITE_THRESHOLD,
-        tracked,
-    )
-    .unwrap_or_else(|error| panic!("the tick's edits must apply: {error}"));
+    let batch = edit_world(world, &edits, tracked)
+        .unwrap_or_else(|error| panic!("the tick's edits must apply: {error}"));
 
     *tracked = batch.tracked;
 
     moves
 }
 
-/// Generates one extent, seeds the queue and the tracked set the way an
-/// activation does, and drives the runtime's own commit until the queue is
-/// empty.
 fn measure_surface(extent: i32) -> SurfaceRun {
     let generated = generate(
         &Progress::generate_path(),
@@ -232,13 +188,6 @@ fn print_surface_run(run: &SurfaceRun) {
     );
 }
 
-/// The generated surface's first tick and its settle: the Falling granular
-/// cells a Generation writes, the cells the first tick moves, and the ticks and
-/// wall time a drain takes to empty the queue. The queue is seeded from the
-/// generator's own list and the tracked set from the emitted Snapshots, and the
-/// drain is the simulation's own, so the figures are the scene's. The grain
-/// count and the moves are world-generation issue 08's figures, re-taken on the
-/// coherent field.
 #[test]
 #[ignore = "bench: cargo test --release generation_first_tick_timings -- --ignored --nocapture (ATLAS_BENCH_SURFACE_EXTENT pins one extent edge)"]
 fn generation_first_tick_timings() {

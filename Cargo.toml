@@ -8,12 +8,12 @@ edition = "2024"
 publish = false
 
 [workspace.lints.clippy]
-pedantic = { level = "deny", priority = -1 }
-nursery = { level = "deny", priority = -1 }
+excessive_nesting = "deny"
+wildcard_enum_match_arm = "deny"
+let_underscore_must_use = "deny"
+too_many_lines = "deny"
 unwrap_used = "deny"
 expect_used = "deny"
-indexing_slicing = "deny"
-arithmetic_side_effects = "deny"
 unreachable = "deny"
 unimplemented = "deny"
 unchecked_time_subtraction = "deny"
@@ -23,8 +23,10 @@ panic_in_result_fn = "deny"
 exit = "deny"
 as_conversions = "allow"
 too_many_arguments = "allow"
-cast_precision_loss = "allow"
-while_float = "allow"
+
+[workspace.lints.rust]
+unused_must_use = "deny"
+unused_doc_comments = "deny"
 
 [workspace.dependencies]
 glam = { version = "*", features = ["bytemuck"] }

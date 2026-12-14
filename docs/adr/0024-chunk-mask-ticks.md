@@ -142,3 +142,9 @@ translated chunk emits no per-cell edit for the cells it moves and the commit
 writes a rewritten chunk whole rather than replaying its moves as edits.
 Restates **Simulation tick** and **Update queue** in `GLOSSARY.md` and replaces
 the sand ball's timings in `README.md`.
+
+Superseded (simplification pass, 2026-12-14) by
+[0026](0026-one-world-map-and-per-cell-simulation.md): the chunk-mask queue,
+post-tick chunk overlay, run translation and whole-chunk rewrite are removed.
+`UpdateQueue` is two ordered sets of cell keys again, and each tick applies
+per-cell edits through `edit_world`.

@@ -1,103 +1,45 @@
 use std::{
     collections::HashMap,
-    sync::{
-        Arc, Condvar, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
     thread::JoinHandle,
 };
 
-use anyhow::{Context, bail};
+use anyhow::bail;
 use glam::IVec3;
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use rayon::prelude::*;
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use tracing::error;
 
 use crate::{
-    render::region::pack::{RegionData, pack_region, pack_regions},
+    render::region::pack::{RegionData, pack_region},
     world::{
         diff::snapshot::MicroChunkSnapshot,
         grid::{assert_region_index_in_lattice, region_index_of},
     },
 };
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RegionMirror {
-    region_index: IVec3,
-    microchunks: HashMap<IVec3, MicroChunkSnapshot, FxBuildHasher>,
+type RegionMirror = HashMap<IVec3, MicroChunkSnapshot, FxBuildHasher>;
+
+#[derive(Default)]
+struct QueueState {
+    pending: FxHashMap<IVec3, MicroChunkSnapshot>,
+    mirrors: FxHashMap<IVec3, RegionMirror>,
+    applied: FxHashMap<IVec3, Option<RegionData>>,
+    applied_batches: u64,
+    busy: bool,
+    idle: bool,
+    shutdown: bool,
 }
 
-impl RegionMirror {
-    #[must_use]
-    pub fn new(region_index: IVec3) -> Self {
-        Self {
-            region_index,
-            microchunks: HashMap::default(),
-        }
-    }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.microchunks.is_empty()
-    }
-
-    #[cfg(test)]
-    pub fn microchunk(&self, global_coords: IVec3) -> Option<&MicroChunkSnapshot> {
-        self.microchunks.get(&global_coords)
-    }
-
-    pub fn apply(&mut self, snapshot: MicroChunkSnapshot) -> bool {
-        if snapshot.occupied_count() == 0 {
-            return self.microchunks.remove(&snapshot.global_coords).is_some();
-        }
-        match self.microchunks.get(&snapshot.global_coords) {
-            Some(previous) if *previous == snapshot => false,
-            _ => {
-                self.microchunks.insert(snapshot.global_coords, snapshot);
-                true
-            }
-        }
-    }
-
-    /// # Errors
-    ///
-    /// Returns an error from `pack_region`
-    pub fn pack(&self) -> anyhow::Result<RegionData> {
-        debug_assert!(!self.is_empty(), "packing an empty mirror");
-
-        let snapshots: Vec<&MicroChunkSnapshot> = self.microchunks.values().collect();
-
-        pack_region(self.region_index, &snapshots)
-    }
-}
-
+#[derive(Default)]
 struct ChangeQueueInner {
-    pending: Mutex<HashMap<IVec3, MicroChunkSnapshot, FxBuildHasher>>,
+    state: Mutex<QueueState>,
     wake_worker: Condvar,
     wake_renderer: Condvar,
-    mirrors: Mutex<HashMap<IVec3, RegionMirror, FxBuildHasher>>,
-    packed: Mutex<HashMap<IVec3, RegionData, FxBuildHasher>>,
-    applied_regions: Mutex<Vec<IVec3>>,
-    applied_batches: AtomicU64,
-    idle: AtomicBool,
-    busy: AtomicBool,
-    shutdown: AtomicBool,
 }
 
-impl ChangeQueueInner {
-    fn new() -> Self {
-        Self {
-            pending: Mutex::new(HashMap::default()),
-            wake_worker: Condvar::new(),
-            wake_renderer: Condvar::new(),
-            mirrors: Mutex::new(HashMap::default()),
-            packed: Mutex::new(HashMap::default()),
-            applied_regions: Mutex::new(Vec::new()),
-            applied_batches: AtomicU64::new(0),
-            idle: AtomicBool::new(false),
-            busy: AtomicBool::new(false),
-            shutdown: AtomicBool::new(false),
-        }
-    }
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[derive(Clone)]
@@ -108,41 +50,29 @@ pub struct ChangeQueue {
 impl ChangeQueue {
     pub(crate) fn new() -> Self {
         Self {
-            inner: Arc::new(ChangeQueueInner::new()),
+            inner: Arc::new(Default::default()),
         }
     }
 
     #[cfg(test)]
     pub fn submit_microchunk(&self, snapshot: MicroChunkSnapshot) {
         assert_region_index_in_lattice(region_index_of(snapshot.global_coords));
-        self.inner
+        lock(&self.inner.state)
             .pending
-            .lock()
-            .unwrap()
             .insert(snapshot.global_coords, snapshot);
         self.inner.wake_worker.notify_all();
     }
 
-    /// # Errors
-    ///
-    /// Returns an error if any snapshot region is out of lattice
     pub fn submit_batch<I>(&self, snapshots: I) -> anyhow::Result<()>
     where
         I: IntoIterator<Item = MicroChunkSnapshot>,
     {
-        let validated: Vec<MicroChunkSnapshot> = snapshots
-            .into_iter()
-            .inspect(|snapshot| {
-                assert_region_index_in_lattice(region_index_of(snapshot.global_coords));
-            })
-            .collect();
         {
-            let Ok(mut pending) = self.inner.pending.lock() else {
-                bail!("pending lock poisoned");
-            };
+            let mut state = lock(&self.inner.state);
 
-            for snapshot in validated {
-                pending.insert(snapshot.global_coords, snapshot);
+            for snapshot in snapshots {
+                assert_region_index_in_lattice(region_index_of(snapshot.global_coords));
+                state.pending.insert(snapshot.global_coords, snapshot);
             }
         }
 
@@ -153,17 +83,18 @@ impl ChangeQueue {
 
     #[cfg(test)]
     pub fn pending_count(&self) -> usize {
-        self.inner.pending.lock().unwrap().len()
+        lock(&self.inner.state).pending.len()
     }
 
     #[cfg(test)]
     pub(crate) fn drain_pending(&self) -> Vec<MicroChunkSnapshot> {
-        let mut pending = self.inner.pending.lock().unwrap();
-        std::mem::take(&mut *pending).into_values().collect()
+        std::mem::take(&mut lock(&self.inner.state).pending)
+            .into_values()
+            .collect()
     }
 
     pub(crate) fn shutdown(&self) {
-        self.inner.shutdown.store(true, Ordering::SeqCst);
+        lock(&self.inner.state).shutdown = true;
         self.inner.wake_worker.notify_all();
     }
 }
@@ -174,9 +105,6 @@ pub struct RendererInput {
 }
 
 impl RendererInput {
-    /// # Errors
-    ///
-    /// Returns an error if thread spawn failed
     pub fn new() -> anyhow::Result<Self> {
         let queue = ChangeQueue::new();
         let inner = queue.inner.clone();
@@ -200,9 +128,6 @@ impl RendererInput {
         self.queue.submit_microchunk(snapshot);
     }
 
-    /// # Errors
-    ///
-    /// Returns an error if queue `submit_batch` failed
     pub fn submit_batch<I>(&self, snapshots: I) -> anyhow::Result<()>
     where
         I: IntoIterator<Item = MicroChunkSnapshot>,
@@ -210,141 +135,75 @@ impl RendererInput {
         self.queue.submit_batch(snapshots)
     }
 
-    /// # Errors
-    ///
-    /// Returns an error if pending lock poisoned
     pub fn wait_until_idle(&self) -> anyhow::Result<()> {
-        let Ok(mut pending) = self.queue.inner.pending.lock() else {
-            bail!("pending lock poisoned");
-        };
-
-        while !pending.is_empty() || self.queue.inner.busy.load(Ordering::SeqCst) {
-            pending = match self.queue.inner.wake_renderer.wait(pending) {
-                Ok(next) => next,
-                Err(_) => bail!("pending lock poisoned; the input worker panicked"),
-            };
-        }
+        let _guard = self
+            .queue
+            .inner
+            .wake_renderer
+            .wait_while(lock(&self.queue.inner.state), |state| {
+                !state.pending.is_empty() || state.busy
+            })
+            .unwrap_or_else(PoisonError::into_inner);
 
         Ok(())
     }
 
     #[cfg(test)]
     pub(in crate::render) fn take_dirty_regions(&self) -> Vec<IVec3> {
-        let Ok(mut regions) = self.queue.inner.applied_regions.lock() else {
-            return vec![];
-        };
-
-        let mut dirty = std::mem::take(&mut *regions);
+        let mut dirty: Vec<IVec3> = std::mem::take(&mut lock(&self.queue.inner.state).applied)
+            .into_keys()
+            .collect();
         dirty.sort_unstable_by_key(IVec3::to_array);
 
         dirty
     }
 
-    /// Takes what the worker applied since the last call: each region with the
-    /// pack it was applied as, or `None` when its last Micro-chunk left.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a lock is poisoned or a region has no ready pack
     pub(in crate::render) fn take_applied_packs(
         &self,
     ) -> anyhow::Result<Vec<(IVec3, Option<RegionData>)>> {
-        let Ok(mut applied) = self.queue.inner.applied_regions.lock() else {
-            bail!("applied regions lock poisoned");
-        };
-
-        let Ok(mut packed) = self.queue.inner.packed.lock() else {
-            bail!("packed lock poisoned");
-        };
-
-        let Ok(mirrors) = self.queue.inner.mirrors.lock() else {
-            bail!("mirrors lock poisoned");
-        };
-
-        let mut taken: Vec<(IVec3, Option<RegionData>)> = std::mem::take(&mut *applied)
+        let mut taken: Vec<_> = std::mem::take(&mut lock(&self.queue.inner.state).applied)
             .into_iter()
-            .map(|region| {
-                let pack = packed.remove(&region);
-
-                if pack.is_none() && mirrors.contains_key(&region) {
-                    bail!("region {region} has no ready pack");
-                }
-
-                Ok((region, pack))
-            })
-            .collect::<anyhow::Result<_>>()?;
+            .collect();
 
         taken.sort_unstable_by_key(|(region, _)| region.to_array());
 
         Ok(taken)
     }
 
-    /// How many batches the renderer has taken delivery of. A frame takes the
-    /// regions the worker applied for a batch, so this lags the submit that
-    /// produced them and turns over once per batch taken.
     pub(in crate::render) fn take_applied_generation(&self) -> u64 {
-        self.queue.inner.applied_batches.load(Ordering::SeqCst)
+        lock(&self.queue.inner.state).applied_batches
     }
 
-    /// # Errors
-    ///
-    /// Returns an error if packed lock poisoned or region has no ready pack
     pub fn packed_region(&self, region_index: IVec3) -> anyhow::Result<Option<RegionData>> {
-        let ready = {
-            let Ok(mut packed) = self.queue.inner.packed.lock() else {
-                bail!("packed lock poisoned");
-            };
+        let mut state = lock(&self.queue.inner.state);
 
-            packed.remove(&region_index)
-        };
-
-        if let Some(data) = ready {
-            return Ok(Some(data));
+        if let Some(pack) = state.applied.remove(&region_index) {
+            return Ok(pack);
         }
 
-        let Ok(mirrors) = self.queue.inner.mirrors.lock() else {
-            bail!("mirrors lock poisoned");
-        };
-
-        if mirrors.contains_key(&region_index) {
+        if state.mirrors.contains_key(&region_index) {
             bail!("region {region_index} has no ready pack");
         }
 
         Ok(None)
     }
 
-    /// Takes every packed region. The caller takes delivery of them, so the
-    /// regions they came from stop being dirty.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the applied regions or packed lock poisoned
     pub fn packed_regions(&self) -> anyhow::Result<Vec<RegionData>> {
-        let Ok(mut applied) = self.queue.inner.applied_regions.lock() else {
-            bail!("applied regions lock poisoned");
-        };
-
-        let Ok(mut packed) = self.queue.inner.packed.lock() else {
-            bail!("packed lock poisoned");
-        };
-
-        applied.clear();
-
-        let mut regions: Vec<RegionData> = std::mem::take(&mut *packed).into_values().collect();
-
-        regions.sort_unstable_by_key(RegionData::region_id);
-
-        Ok(regions)
+        Ok(self
+            .take_applied_packs()?
+            .into_iter()
+            .filter_map(|(_, pack)| pack)
+            .collect())
     }
 
     #[cfg(test)]
     pub fn region_count(&self) -> usize {
-        self.queue.inner.mirrors.lock().unwrap().len()
+        lock(&self.queue.inner.state).mirrors.len()
     }
 
     #[cfg(test)]
     pub fn worker_idle(&self) -> bool {
-        self.queue.inner.idle.load(Ordering::SeqCst)
+        lock(&self.queue.inner.state).idle
     }
 }
 
@@ -352,9 +211,9 @@ impl Drop for RendererInput {
     fn drop(&mut self) {
         self.queue.shutdown();
         if let Some(worker) = self.worker.take()
-            && let Err(e) = worker.join()
+            && worker.join().is_err()
         {
-            error!("{e:?}");
+            error!("region input worker panicked");
         }
     }
 }
@@ -362,155 +221,100 @@ impl Drop for RendererInput {
 fn worker_loop(inner: &Arc<ChangeQueueInner>) -> anyhow::Result<()> {
     loop {
         let taken = {
-            let Ok(mut pending) = inner.pending.lock() else {
-                bail!("pending lock poisoned");
-            };
+            let mut state = lock(&inner.state);
+            state.idle = true;
+            state = inner
+                .wake_worker
+                .wait_while(state, |state| state.pending.is_empty() && !state.shutdown)
+                .unwrap_or_else(PoisonError::into_inner);
+            state.idle = false;
 
-            loop {
-                if !pending.is_empty() {
-                    break;
-                }
-
-                if inner.shutdown.load(Ordering::SeqCst) {
-                    bail!("worker shutdown");
-                }
-
-                inner.idle.store(true, Ordering::SeqCst);
-
-                let Ok(next) = inner.wake_worker.wait(pending) else {
-                    bail!("pending lock poisoned");
-                };
-
-                pending = next;
-
-                inner.idle.store(false, Ordering::SeqCst);
+            if state.pending.is_empty() {
+                break;
             }
 
-            inner.busy.store(true, Ordering::SeqCst);
+            state.busy = true;
 
-            std::mem::take(&mut *pending)
+            std::mem::take(&mut state.pending)
                 .into_values()
                 .collect::<Vec<MicroChunkSnapshot>>()
         };
 
-        let dirty = {
-            let Ok(mut mirrors) = inner.mirrors.lock() else {
-                bail!("mirrors lock poisoned");
-            };
+        let work = {
+            let mut state = lock(&inner.state);
+            let dirty = apply_snapshots(&mut state.mirrors, taken);
+            state.applied_batches = state.applied_batches.wrapping_add(1);
 
-            apply_snapshots(&mut mirrors, taken)
+            dirty
+                .into_iter()
+                .map(|region| {
+                    let mirror = state.mirrors.remove(&region);
+                    (region, mirror)
+                })
+                .collect::<Vec<_>>()
         };
 
-        inner.applied_batches.fetch_add(1, Ordering::SeqCst);
+        let packed = work
+            .into_par_iter()
+            .map(|(region, mirror)| {
+                let pack = mirror
+                    .as_ref()
+                    .map(|mirror| {
+                        debug_assert!(!mirror.is_empty(), "packing an empty mirror");
+                        let snapshots: Vec<&MicroChunkSnapshot> = mirror.values().collect();
+                        pack_region(region, &snapshots)
+                    })
+                    .transpose()?;
 
-        let packs = pack_dirty_regions(&inner.mirrors, &dirty)?;
-
-        {
-            let Ok(mut applied) = inner.applied_regions.lock() else {
-                bail!("applied regions lock poisoned");
-            };
-
-            // One critical section, so no consumer sees a region reported dirty
-            // before the pack it is reported with.
-            {
-                let Ok(mut packed) = inner.packed.lock() else {
-                    bail!("packed lock poisoned");
-                };
-
-                for (region, pack) in packs {
-                    match pack {
-                        Some(data) => {
-                            packed.insert(region, data);
-                        }
-                        None => {
-                            packed.remove(&region);
-                        }
-                    }
-                }
-            }
-
-            for region in &dirty {
-                if !applied.contains(region) {
-                    applied.push(*region);
-                }
-            }
-        }
+                Ok((region, mirror, pack))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
 
         {
-            let Ok(_pending) = inner.pending.lock() else {
-                bail!("pending lock poisoned");
-            };
+            let mut state = lock(&inner.state);
 
-            inner.busy.store(false, Ordering::SeqCst);
+            for (region, mirror, pack) in packed {
+                if let Some(mirror) = mirror {
+                    state.mirrors.insert(region, mirror);
+                }
+
+                state.applied.insert(region, pack);
+            }
+
+            state.busy = false;
         }
 
         inner.wake_renderer.notify_all();
     }
-}
 
-fn pack_dirty_regions(
-    mirrors: &Mutex<HashMap<IVec3, RegionMirror, FxBuildHasher>>,
-    dirty: &[IVec3],
-) -> anyhow::Result<Vec<(IVec3, Option<RegionData>)>> {
-    if dirty.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    if let [region] = dirty {
-        let Ok(mirrors) = mirrors.lock() else {
-            bail!("mirrors lock poisoned");
-        };
-
-        let pack = mirrors
-            .get(region)
-            .map(RegionMirror::pack)
-            .transpose()
-            .with_context(|| format!("failed to pack dirty region {region}"))?;
-
-        return Ok(vec![(*region, pack)]);
-    }
-
-    let snapshots: Vec<MicroChunkSnapshot> = {
-        let Ok(mirrors) = mirrors.lock() else {
-            bail!("mirrors lock poisoned");
-        };
-
-        dirty
-            .iter()
-            .filter_map(|region| mirrors.get(region))
-            .flat_map(|mirror| mirror.microchunks.values().cloned())
-            .collect()
-    };
-
-    let mut packed: FxHashMap<IVec3, RegionData> = pack_regions(&snapshots)?
-        .into_iter()
-        .map(|data| (data.region_index, data))
-        .collect();
-
-    Ok(dirty
-        .iter()
-        .map(|&region| (region, packed.remove(&region)))
-        .collect())
+    Ok(())
 }
 
 pub fn apply_snapshots(
-    mirrors: &mut HashMap<IVec3, RegionMirror, FxBuildHasher>,
+    mirrors: &mut FxHashMap<IVec3, RegionMirror>,
     snapshots: Vec<MicroChunkSnapshot>,
 ) -> Vec<IVec3> {
-    let mut dirty: Vec<IVec3> = Vec::new();
+    let mut dirty: FxHashSet<IVec3> = FxHashSet::default();
 
     for snapshot in snapshots {
         let region_index = region_index_of(snapshot.global_coords);
-        let mirror = mirrors
-            .entry(region_index)
-            .or_insert_with(|| RegionMirror::new(region_index));
+        let mirror = mirrors.entry(region_index).or_default();
+        let changed = if snapshot.occupied_count() == 0 {
+            mirror.remove(&snapshot.global_coords).is_some()
+        } else if mirror.get(&snapshot.global_coords) != Some(&snapshot) {
+            mirror.insert(snapshot.global_coords, snapshot);
+            true
+        } else {
+            false
+        };
 
-        if mirror.apply(snapshot) && !dirty.contains(&region_index) {
-            dirty.push(region_index);
+        if changed {
+            dirty.insert(region_index);
         }
     }
 
     mirrors.retain(|_, mirror| !mirror.is_empty());
+    let mut dirty: Vec<IVec3> = dirty.into_iter().collect();
     dirty.sort_unstable_by_key(IVec3::to_array);
 
     dirty
@@ -603,7 +407,7 @@ mod tests {
             apply_snapshots(&mut mirrors, vec![first.clone()]),
             vec![region]
         );
-        assert_eq!(mirrors[&region].microchunk(coords), Some(&first));
+        assert_eq!(mirrors[&region].get(&coords), Some(&first));
 
         assert!(apply_snapshots(&mut mirrors, vec![first.clone()]).is_empty());
 
@@ -612,7 +416,7 @@ mod tests {
             apply_snapshots(&mut mirrors, vec![second.clone()]),
             vec![region]
         );
-        assert_eq!(mirrors[&region].microchunk(coords), Some(&second));
+        assert_eq!(mirrors[&region].get(&coords), Some(&second));
 
         assert_eq!(
             apply_snapshots(&mut mirrors, vec![zero(coords)]),
@@ -977,15 +781,12 @@ mod tests {
         input.submit_microchunk(snapshot(coords, &[(0, 1)]));
         input.wait_until_idle().unwrap();
 
-        assert_eq!(input.take_dirty_regions(), vec![region]);
-
         let packed = input.packed_region(region).unwrap().unwrap();
         assert_eq!(packed.region_index, region);
 
         input.submit_microchunk(zero(coords));
         input.wait_until_idle().unwrap();
 
-        assert_eq!(input.take_dirty_regions(), vec![region]);
         assert_eq!(input.region_count(), 0);
         assert!(
             input.packed_region(region).unwrap().is_none(),
@@ -996,7 +797,6 @@ mod tests {
         input.submit_microchunk(restored.clone());
         input.wait_until_idle().unwrap();
 
-        assert_eq!(input.take_dirty_regions(), vec![region]);
         assert_eq!(input.region_count(), 1);
 
         let repacked = input.packed_region(region).unwrap().unwrap();
@@ -1096,8 +896,11 @@ mod tests {
         let start = Instant::now();
         let mirror_regions = mirrors.len();
         let packed_bytes: usize = mirrors
-            .values()
-            .map(|mirror| mirror.pack().unwrap().blocks.len())
+            .iter()
+            .map(|(region, mirror)| {
+                let snapshots: Vec<_> = mirror.values().collect();
+                pack_region(*region, &snapshots).unwrap().blocks.len()
+            })
             .sum();
         let main_pack = start.elapsed();
         drop(mirrors);

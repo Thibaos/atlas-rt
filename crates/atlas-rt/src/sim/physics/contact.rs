@@ -1,5 +1,3 @@
-use std::ops::RangeInclusive;
-
 use glam::{IVec3, Vec3};
 
 use crate::sim::profile::PlayerProfile;
@@ -7,14 +5,8 @@ use crate::world::grid::in_lattice;
 
 use super::field::Field;
 
-/// The face slack every contact test keeps. A sweep snaps the box onto the
-/// integer face it stopped at, so this is also the most an overlap can be off
-/// by at the lattice's 2048-unit edge, where an f32 has a 2.44e-4 ULP.
 const EPSILON: f32 = 1.0e-3;
 
-/// How close to a cell top the feet must sit to rest on it. One gravity
-/// step of a resting player is 2.67e-2, so a moving player never reads
-/// Grounded and only rests, bridges, and landed sweeps do.
 const CONTACT: f32 = 1.1e-2;
 
 #[derive(Clone, Copy, Debug)]
@@ -25,85 +17,61 @@ pub(in crate::sim) enum Axis {
 }
 
 impl Axis {
+    const ACROSS: [[Self; 2]; 3] = [[Self::Y, Self::Z], [Self::X, Self::Z], [Self::X, Self::Y]];
+
     const fn across(self) -> [Self; 2] {
-        match self {
-            Self::X => [Self::Y, Self::Z],
-            Self::Y => [Self::X, Self::Z],
-            Self::Z => [Self::X, Self::Y],
-        }
+        Self::ACROSS[self as usize]
     }
 
-    pub(in crate::sim) const fn coordinate(self, cell: IVec3) -> i32 {
-        match self {
-            Self::X => cell.x,
-            Self::Y => cell.y,
-            Self::Z => cell.z,
-        }
+    pub(in crate::sim) fn coordinate(self, cell: IVec3) -> i32 {
+        cell.to_array()[self as usize]
     }
 
-    pub(in crate::sim) const fn get(self, position: Vec3) -> f32 {
-        match self {
-            Self::X => position.x,
-            Self::Y => position.y,
-            Self::Z => position.z,
-        }
+    pub(in crate::sim) fn get(self, position: Vec3) -> f32 {
+        position.to_array()[self as usize]
     }
 
-    pub(in crate::sim) const fn set(self, position: Vec3, value: f32) -> Vec3 {
-        match self {
-            Self::X => Vec3::new(value, position.y, position.z),
-            Self::Y => Vec3::new(position.x, value, position.z),
-            Self::Z => Vec3::new(position.x, position.y, value),
-        }
+    pub(in crate::sim) fn set(self, position: Vec3, value: f32) -> Vec3 {
+        let mut values = position.to_array();
+        values[self as usize] = value;
+        Vec3::from_array(values)
     }
 
-    /// Feet to box top: the distance a positive contact steps back over.
-    fn ahead(self, profile: PlayerProfile) -> f32 {
-        match self {
-            Self::X => profile.width * 0.5,
-            Self::Y => profile.body_height,
-            Self::Z => profile.depth * 0.5,
-        }
-    }
-
-    /// Box bottom to feet: the distance a negative contact steps back over.
-    fn behind(self, profile: PlayerProfile) -> f32 {
-        match self {
+    fn extent(self, profile: PlayerProfile) -> (f32, f32) {
+        let behind = match self {
             Self::X => profile.width * 0.5,
             Self::Y => 0.0,
             Self::Z => profile.depth * 0.5,
-        }
+        };
+        let ahead = if matches!(self, Self::Y) {
+            profile.body_height
+        } else {
+            behind
+        };
+
+        (behind, ahead)
     }
 
-    fn min(self, feet: Vec3, profile: PlayerProfile) -> f32 {
-        self.get(feet) - self.behind(profile)
+    pub(in crate::sim) fn min(self, feet: Vec3, profile: PlayerProfile) -> f32 {
+        self.get(feet) - self.extent(profile).0
     }
 
-    fn max(self, feet: Vec3, profile: PlayerProfile) -> f32 {
-        self.get(feet) + self.ahead(profile)
+    pub(in crate::sim) fn max(self, feet: Vec3, profile: PlayerProfile) -> f32 {
+        self.get(feet) + self.extent(profile).1
     }
 }
 
-/// The collider box the feet anchor: the bottom sits on the feet, the top
-/// `body_height` above them, and x and z reach half the width and depth out.
 pub(in crate::sim) fn bounds(feet: Vec3, profile: PlayerProfile) -> (Vec3, Vec3) {
-    (
-        Vec3::new(
-            Axis::X.min(feet, profile),
-            Axis::Y.min(feet, profile),
-            Axis::Z.min(feet, profile),
-        ),
-        Vec3::new(
-            Axis::X.max(feet, profile),
-            Axis::Y.max(feet, profile),
-            Axis::Z.max(feet, profile),
-        ),
-    )
+    let half = Vec3::new(profile.width * 0.5, 0.0, profile.depth * 0.5);
+    let max = Vec3::new(
+        feet.x + half.x,
+        feet.y + profile.body_height,
+        feet.z + half.z,
+    );
+
+    (feet - half, max)
 }
 
-/// Moves the feet `delta` along `axis` and stops on the first blocking face
-/// the box sweeps into, with the feet left exactly on it, reported as the
-/// cell that owns the face.
 pub(in crate::sim) fn sweep(
     field: &Field,
     feet: Vec3,
@@ -115,74 +83,64 @@ pub(in crate::sim) fn sweep(
         return (feet, None);
     }
 
-    let lo = axis.min(feet, profile);
-    let hi = axis.max(feet, profile);
+    let (behind, ahead) = axis.extent(profile);
+    let lo = axis.get(feet) - behind;
+    let hi = axis.get(feet) + ahead;
     let [first, second] = axis.across();
+    let mut ranges = [(0i32, 0i32); 3];
+    let range = |low: f32, high: f32| (low.floor() as i32 - 1, high.floor() as i32 + 1);
 
-    let (mut region_min, mut region_max) = (Vec3::ZERO, Vec3::ZERO);
+    ranges[axis as usize] = range(lo.min(hi + delta), hi.max(lo + delta));
 
-    place(
-        &mut region_min,
-        &mut region_max,
-        axis,
-        (
-            lo.min(hi + delta).floor() - 1.0,
-            hi.max(lo + delta).floor() + 2.0,
-        ),
-    );
-    place(
-        &mut region_min,
-        &mut region_max,
-        first,
-        padded(first, feet, profile),
-    );
-    place(
-        &mut region_min,
-        &mut region_max,
-        second,
-        padded(second, feet, profile),
-    );
+    for current in [first, second] {
+        ranges[current as usize] = range(current.min(feet, profile), current.max(feet, profile));
+    }
 
     let positive = delta > 0.0;
     let mut limit = if positive { hi + delta } else { lo + delta };
     let mut contact: Option<IVec3> = None;
+    let first_min = first.min(feet, profile);
+    let first_max = first.max(feet, profile);
+    let second_min = second.min(feet, profile);
+    let second_max = second.max(feet, profile);
 
-    for cell in cells(region_min, region_max) {
-        if !field.blocks(cell) {
-            continue;
-        }
+    for x in ranges[0].0..=ranges[0].1 {
+        for y in ranges[1].0..=ranges[1].1 {
+            for z in ranges[2].0..=ranges[2].1 {
+                let cell = IVec3::new(x, y, z);
 
-        if !crosses(first, feet, profile, cell) || !crosses(second, feet, profile, cell) {
-            continue;
-        }
+                if !field.blocks(cell)
+                    || !spans(first.coordinate(cell) as f32, first_min, first_max)
+                    || !spans(second.coordinate(cell) as f32, second_min, second_max)
+                {
+                    continue;
+                }
 
-        let face = axis.coordinate(cell) as f32;
-        let stop = if positive { face } else { face + 1.0 };
-        let reachable = if positive {
-            stop >= hi - EPSILON && stop < hi + delta && stop < limit
-        } else {
-            stop <= lo + EPSILON && stop > lo + delta && stop > limit
-        };
+                let face = axis.coordinate(cell) as f32;
+                let stop = if positive { face } else { face + 1.0 };
+                let reachable = if positive {
+                    stop >= hi - EPSILON && stop < hi + delta && stop < limit
+                } else {
+                    stop <= lo + EPSILON && stop > lo + delta && stop > limit
+                };
 
-        if reachable {
-            limit = stop;
-            contact = Some(cell);
+                if reachable {
+                    limit = stop;
+                    contact = Some(cell);
+                }
+            }
         }
     }
 
-    let feet = if contact.is_none() {
-        axis.set(feet, axis.get(feet) + delta)
-    } else if positive {
-        axis.set(feet, limit - axis.ahead(profile))
-    } else {
-        axis.set(feet, limit + axis.behind(profile))
+    let feet = match contact {
+        None => axis.set(feet, axis.get(feet) + delta),
+        Some(_) if positive => axis.set(feet, limit - ahead),
+        Some(_) => axis.set(feet, limit + behind),
     };
 
     (feet, contact)
 }
 
-/// The blocking cells the box spans with slack on every face, so a box
-/// resting exactly on a face does not count as overlapping the cell under it.
 pub(in crate::sim) fn overlapping<'a>(
     field: &'a Field<'a>,
     feet: Vec3,
@@ -193,19 +151,15 @@ pub(in crate::sim) fn overlapping<'a>(
     hits(field, min, max)
 }
 
-/// The blocking cells inside the box, with the same face slack.
 fn hits<'a>(field: &'a Field<'a>, min: Vec3, max: Vec3) -> impl Iterator<Item = IVec3> + 'a {
-    cells(min, max).filter(move |cell| inside(*cell, min, max) && field.blocks(*cell))
+    cells(min + Vec3::splat(EPSILON), max - Vec3::splat(EPSILON))
+        .filter(move |cell| field.blocks(*cell))
 }
 
-/// Whether any blocking cell sits inside the box, with the same face slack.
 pub(in crate::sim) fn blocked(field: &Field, min: Vec3, max: Vec3) -> bool {
     hits(field, min, max).next().is_some()
 }
 
-/// Whether blocking cells hold the feet: any cell under the footprint whose
-/// top sits within contact tolerance, or a one cell crack the footprint
-/// bridges across.
 pub(in crate::sim) fn grounded(field: &Field, feet: Vec3, profile: PlayerProfile) -> bool {
     let face = feet.y.round();
 
@@ -214,117 +168,56 @@ pub(in crate::sim) fn grounded(field: &Field, feet: Vec3, profile: PlayerProfile
     }
 
     let (min, max) = bounds(feet, profile);
-
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // the face is whole
-    let row = (face - 1.0) as i32;
+    let row = face as i32 - 1;
     let xs = span(min.x, max.x);
     let zs = span(min.z, max.z);
-
+    let over_z = |x: i32| zs.clone().all(|z| field.blocks(IVec3::new(x, row, z)));
+    let over_x = |z: i32| xs.clone().all(|x| field.blocks(IVec3::new(x, row, z)));
     let held = xs
         .clone()
         .any(|x| zs.clone().any(|z| field.blocks(IVec3::new(x, row, z))));
 
-    held || bridged(field, row, &xs, &zs)
-}
-
-/// Whether the empty footprint sits over a one cell crack: the span on one
-/// axis is a single cell and both neighbor lines over the other axis block.
-fn bridged(field: &Field, row: i32, xs: &RangeInclusive<i32>, zs: &RangeInclusive<i32>) -> bool {
-    let over_z = |x: i32| zs.clone().all(|z| field.blocks(IVec3::new(x, row, z)));
-    let over_x = |z: i32| xs.clone().all(|x| field.blocks(IVec3::new(x, row, z)));
-
-    let gap_x = xs.start() == xs.end()
+    held || (xs.start() == xs.end()
         && over_z(xs.start().saturating_sub(1))
-        && over_z(xs.end().saturating_add(1));
-    let gap_z = zs.start() == zs.end()
-        && over_x(zs.start().saturating_sub(1))
-        && over_x(zs.end().saturating_add(1));
-
-    gap_x || gap_z
+        && over_z(xs.end().saturating_add(1)))
+        || (zs.start() == zs.end()
+            && over_x(zs.start().saturating_sub(1))
+            && over_x(zs.end().saturating_add(1)))
 }
 
-/// The cells a box face spans, slack pulled in from both ends so a face
-/// sitting exactly on an integer stays inside the cell it rests on.
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // lattice faces are whole numbers
-fn span(min: f32, max: f32) -> RangeInclusive<i32> {
+fn span(min: f32, max: f32) -> std::ops::RangeInclusive<i32> {
     ((min + EPSILON).floor() as i32)..=((max - EPSILON).floor() as i32)
 }
 
-/// The height a step would climb in the contacted column: the top of the
-/// blocking stack the feet run into, within the step height, or no step.
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // feet and step heights sit in the lattice
 pub(in crate::sim) fn step_rise(
     field: &Field,
     feet: Vec3,
     profile: PlayerProfile,
     contact: IVec3,
 ) -> Option<f32> {
-    if profile.step_height < 1 {
+    if profile.step_height == 0 {
         return None;
     }
 
     let column = IVec3::new(contact.x, 0, contact.z);
     let lo = feet.y.round() as i32;
     let hi = (feet.y + profile.step_height as f32 - 1.0 + EPSILON).floor() as i32;
-
-    let mut bottom = lo;
-
-    while bottom <= hi && !field.blocks(column.with_y(bottom)) {
-        bottom = bottom.saturating_add(1);
-    }
-
-    if bottom > hi {
-        return None;
-    }
-
-    let mut top = bottom.saturating_add(1);
-
-    while in_lattice(column.with_y(top)) && field.blocks(column.with_y(top)) {
-        top = top.saturating_add(1);
-    }
+    let bottom = (lo..=hi).find(|&y| field.blocks(column.with_y(y)))?;
+    let top = (bottom + 1..)
+        .take_while(|&y| in_lattice(column.with_y(y)) && field.blocks(column.with_y(y)))
+        .last()
+        .unwrap_or(bottom)
+        + 1;
 
     let rise = top as f32 - feet.y;
 
-    if rise < EPSILON || rise > profile.step_height as f32 + EPSILON {
-        return None;
-    }
-
-    Some(rise)
+    (rise >= EPSILON && rise <= profile.step_height as f32 + EPSILON).then_some(rise)
 }
 
-fn padded(axis: Axis, feet: Vec3, profile: PlayerProfile) -> (f32, f32) {
-    (
-        axis.min(feet, profile).floor() - 1.0,
-        axis.max(feet, profile).floor() + 2.0,
-    )
+fn spans(value: f32, min: f32, max: f32) -> bool {
+    value < max - EPSILON && value + 1.0 > min + EPSILON
 }
 
-const fn place(min: &mut Vec3, max: &mut Vec3, axis: Axis, range: (f32, f32)) {
-    let (low, high) = range;
-
-    *min = axis.set(*min, low);
-    *max = axis.set(*max, high);
-}
-
-/// Whether the cell spans the box on one of the sweep's face axes, the test
-/// that lets a sweep skip cells already inside the box.
-fn crosses(axis: Axis, feet: Vec3, profile: PlayerProfile, cell: IVec3) -> bool {
-    let value = axis.coordinate(cell) as f32;
-
-    value < axis.max(feet, profile) - EPSILON && value + 1.0 > axis.min(feet, profile) + EPSILON
-}
-
-fn inside(cell: IVec3, min: Vec3, max: Vec3) -> bool {
-    (cell.x as f32) < max.x - EPSILON
-        && (cell.x.saturating_add(1)) as f32 > min.x + EPSILON
-        && (cell.y as f32) < max.y - EPSILON
-        && (cell.y.saturating_add(1)) as f32 > min.y + EPSILON
-        && (cell.z as f32) < max.z - EPSILON
-        && (cell.z.saturating_add(1)) as f32 > min.z + EPSILON
-}
-
-/// The cells the player collider spans, from `bottom` under the feet to `top`
-/// above them.
 pub(in crate::sim) fn footprint(
     feet: Vec3,
     profile: PlayerProfile,
@@ -341,7 +234,7 @@ pub(in crate::sim) fn footprint(
 
 fn cells(min: Vec3, max: Vec3) -> impl Iterator<Item = IVec3> {
     let start = min.floor().as_ivec3();
-    let end = max.ceil().as_ivec3().saturating_sub(IVec3::ONE);
+    let end = max.ceil().as_ivec3() - IVec3::ONE;
 
     (start.x..=end.x).flat_map(move |x| {
         (start.y..=end.y).flat_map(move |y| (start.z..=end.z).map(move |z| IVec3::new(x, y, z)))

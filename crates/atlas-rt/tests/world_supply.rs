@@ -11,7 +11,7 @@ use atlas_rt::world::{
     generation::GenerationParams,
     load::{
         progress::Progress,
-        supply::{FileWorldSource, SuppliedWorld, WorldSource, generate, load},
+        supply::{SuppliedWorld, WorldSource, generate, load},
     },
     material::PhysicalMaterialTable,
     vocabulary::Vocabulary,
@@ -30,19 +30,19 @@ const UNREADABLE: &str = "in-memory unreadable world";
 
 /// The tracked fixture as the shared file source, read with its sibling
 /// override path.
-fn fixture() -> FileWorldSource {
-    FileWorldSource::new(WORLD, WORLD)
+fn fixture() -> WorldSource {
+    WorldSource::file(WORLD, WORLD)
 }
 
 #[test]
 fn the_file_source_reads_its_path_and_reports_its_display_name() {
-    let source = FileWorldSource::new(WORLD, "a displayed world");
+    let source = WorldSource::file(WORLD, "a displayed world");
 
     assert_eq!(source.name(), "a displayed world");
 
     let path = PathBuf::from(WORLD);
 
-    assert_eq!(source.filesystem_path(), Some(path.clone()));
+    assert_eq!(source.path(), Some(path.as_path()));
     assert_eq!(
         source
             .read()
@@ -53,7 +53,7 @@ fn the_file_source_reads_its_path_and_reports_its_display_name() {
 
 #[test]
 fn a_file_source_that_cannot_read_fails_with_an_error_that_names_the_source() {
-    let source = FileWorldSource::new("assets/test/no-such-fixture.vox", "a missing world");
+    let source = WorldSource::file("assets/test/no-such-fixture.vox", "a missing world");
 
     let reason = std::fs::read("assets/test/no-such-fixture.vox")
         .err()
@@ -80,41 +80,12 @@ fn a_file_source_that_cannot_read_fails_with_an_error_that_names_the_source() {
     assert!(text.contains(&reason), "the reason survives: {text}");
 }
 
-/// Bytes held in memory, standing in for a file on disk.
-struct Bytes {
-    name: &'static str,
-    bytes: Vec<u8>,
-}
-
-impl WorldSource for Bytes {
-    fn name(&self) -> String {
-        self.name.to_owned()
-    }
-
-    fn read(&self) -> Result<Vec<u8>, String> {
-        Ok(self.bytes.clone())
-    }
-}
-
-/// A source whose read fails, standing in for a missing file.
-struct Unreadable;
-
-impl WorldSource for Unreadable {
-    fn name(&self) -> String {
-        UNREADABLE.to_owned()
-    }
-
-    fn read(&self) -> Result<Vec<u8>, String> {
-        Err(String::from("no such file"))
-    }
-}
-
-fn supplied(source: &dyn WorldSource) -> SuppliedWorld {
+fn supplied(source: &WorldSource) -> SuppliedWorld {
     load(source, usize::MAX, &Progress::load_path())
         .unwrap_or_else(|error| panic!("{} must load: {error:#}", source.name()))
 }
 
-fn refused(source: &dyn WorldSource) -> String {
+fn refused(source: &WorldSource) -> String {
     let error = load(source, usize::MAX, &Progress::load_path())
         .err()
         .unwrap_or_else(|| panic!("{} must fail", source.name()));
@@ -197,10 +168,7 @@ fn an_in_lattice_load_reports_no_clipping_and_no_granular_cells() {
 
 #[test]
 fn a_malformed_world_fails_with_an_error_that_names_the_source() {
-    let source = Bytes {
-        name: MALFORMED,
-        bytes: vec![0xde, 0xad, 0xbe, 0xef],
-    };
+    let source = WorldSource::bytes(MALFORMED, vec![0xde, 0xad, 0xbe, 0xef]);
     let text = refused(&source);
 
     assert!(
@@ -212,7 +180,7 @@ fn a_malformed_world_fails_with_an_error_that_names_the_source() {
 
 #[test]
 fn a_source_that_cannot_be_read_fails_with_an_error_that_names_the_source() {
-    let text = refused(&Unreadable);
+    let text = refused(&WorldSource::unreadable(UNREADABLE, "no such file"));
 
     assert!(
         text.contains(UNREADABLE),

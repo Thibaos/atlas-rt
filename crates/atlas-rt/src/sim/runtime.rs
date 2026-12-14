@@ -1,5 +1,3 @@
-use std::collections::hash_map::Entry;
-use std::mem;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, PoisonError, RwLock};
@@ -8,33 +6,22 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use glam::{IVec3, Vec2};
-use rustc_hash::FxHashMap;
 use tracing::error;
 
 use crate::world::World;
 use crate::world::diff::{
     batch::{TrackedCoords, plan_load},
-    edit::{VoxelChange, VoxelEdit, edit_world},
+    edit::{EditError, VoxelChange, VoxelEdit, edit_world},
     snapshot::MicroChunkSnapshot,
 };
-use crate::world::grid::in_lattice;
 use crate::world::material::PhysicalMaterialTable;
-use crate::world::rain::Emitter;
-use crate::world::vocabulary::Material;
 
-use super::commit::{self, REWRITE_THRESHOLD};
 use super::input::{InputSample, PlayerState};
-use super::physics::controller::Controller;
-use super::physics::field::{Field, Overlay};
 use super::physics::queue::UpdateQueue;
-use super::physics::rules::{self, DrainPolicy, ParityPolicy};
+use super::physics::rules::{self, ParityPolicy};
 use super::physics::spawn::{floor_pose, pose};
 use super::profile::PlayerProfile;
-use super::rain;
-use super::scheduler::Scheduler;
 
-/// One frame of host time and buffered input, one pause change, one edit
-/// command, one World handover, or the shutdown that ends the loop.
 enum Message {
     Frame {
         elapsed: Duration,
@@ -46,12 +33,6 @@ enum Message {
     Shutdown,
 }
 
-/// The `World` handover.
-///
-/// The loaded `World` with the snapshots and tracked set that describe what
-/// the renderer already holds, and the emitter that rains grains into it while
-/// the World is active. The sim plans the snapshots under its write lock, so it
-/// owns tracking from here on.
 #[derive(Debug)]
 pub struct Activation {
     pub world: World,
@@ -59,11 +40,9 @@ pub struct Activation {
     pub tracked: TrackedCoords,
     pub materials: PhysicalMaterialTable,
     pub granular_cells: Option<Vec<IVec3>>,
-    pub emitter: Option<Emitter>,
+    pub emitter: Option<crate::world::rain::Emitter>,
 }
 
-/// What the sim hands back: an activation batch, the readiness reply, or one
-/// tick's end.
 #[derive(Debug)]
 pub enum Push {
     ActivationBatch(Vec<MicroChunkSnapshot>),
@@ -71,8 +50,6 @@ pub enum Push {
     Tick(TickEnd),
 }
 
-/// One tick's end, sent as the tick finishes rather than at the end of the
-/// update it belongs to, so the host shows every step the World took.
 #[derive(Debug)]
 pub struct TickEnd {
     pub player: PlayerState,
@@ -81,21 +58,12 @@ pub struct TickEnd {
     pub report: UpdateReport,
 }
 
-/// The grains an emitter planted on one tick, and the ones it could not because
-/// their cell already held a grain.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Emission {
     pub emitted: usize,
     pub skipped: usize,
 }
 
-/// What one tick did: the batch its commits produced, the grains the queue
-/// served, the grains the emitter planted, and the two windows it spent.
-///
-/// `discarded` rides the first tick of an update, the only one that can report
-/// what the scheduler dropped before the update ran. `processed` is the queued
-/// cells the rules evaluated, moved or not, which is the scene's own size and
-/// what the host's log divides by the ticks it reports.
 #[derive(Debug)]
 pub struct UpdateReport {
     pub batch: Option<Vec<MicroChunkSnapshot>>,
@@ -107,50 +75,51 @@ pub struct UpdateReport {
     pub commit_time: Duration,
 }
 
-/// Spawns the sim thread against `world` and returns the host's handle to it.
-/// The sim takes no ticks until an activation arrives.
-///
-/// The parity policy fixes how a grain breaks a diagonal tie for the life of
-/// the sim, and the drain policy fixes how each tick serves the queue.
-///
-/// # Errors
-///
-/// Returns an error when the operating system refuses the thread.
 pub fn spawn(
     world: Arc<RwLock<World>>,
     profile: PlayerProfile,
     parity: ParityPolicy,
-    policy: DrainPolicy,
 ) -> Result<Handle> {
     let (host, inbox) = mpsc::channel();
     let (pushes, outbox) = mpsc::channel();
     let shutdown = Arc::new(AtomicBool::new(false));
 
     let shared = Arc::clone(&world);
-    let runtime = Runtime::new(
-        shared,
+    let runtime = Runtime {
+        world: shared,
         profile,
         parity,
-        policy,
+        materials: PhysicalMaterialTable::default(),
+        queue: UpdateQueue::default(),
+        tracked: TrackedCoords::default(),
+        commands: Vec::new(),
+        rule_edits: Vec::new(),
+        emitter: None,
+        tick_count: 0,
+        accumulated: Duration::ZERO,
+        player: floor_pose(),
+        controller: super::physics::controller::Controller::new(),
+        movement: Vec2::ZERO,
         pushes,
-        Arc::clone(&shutdown),
-    );
+        shutdown: Arc::clone(&shutdown),
+        active: false,
+        paused: false,
+    };
 
     let thread = thread::Builder::new()
         .name(String::from("atlas-sim"))
         .spawn(move || runtime.run(&inbox))
         .context("failed to spawn the simulation thread")?;
 
-    Ok(Handle::new(world, host, outbox, thread, shutdown))
+    Ok(Handle {
+        world,
+        host,
+        pushes: outbox,
+        thread: Some(thread),
+        shutdown,
+    })
 }
 
-/// The host's end of the boundary: the shared World, frames, pause changes,
-/// commands and activations in, readiness and tick-end pushes out.
-///
-/// Dropping it raises the shutdown flag and then waits for the sim thread,
-/// which abandons any queued work promptly instead of draining the inbox.
-/// The Shutdown message that follows the flag only wakes a thread parked in
-/// `recv`, and may be dropped once the thread has already stopped.
 pub struct Handle {
     world: Arc<RwLock<World>>,
     host: mpsc::Sender<Message>,
@@ -160,74 +129,33 @@ pub struct Handle {
 }
 
 impl Handle {
-    /// The shared World, for host queries under the read lock. The sim reads
-    /// it to evaluate and takes the write lock to commit or to activate.
     #[must_use]
     pub const fn world(&self) -> &Arc<RwLock<World>> {
         &self.world
     }
 
-    /// Sends one frame of elapsed time and buffered input. The sim advances
-    /// only while frames arrive.
     pub fn frame(&self, elapsed: Duration, sample: InputSample) {
         self.send(Message::Frame { elapsed, sample });
     }
 
-    /// Freezes or resumes the sim's clock. A pause drops the owed time and
-    /// the buffered jump edge; frames owe nothing while it holds, and the
-    /// resume starts from no accumulated time.
     pub fn set_paused(&self, paused: bool) {
-        self.send(Message::Paused(paused));
+        self.send(Message::Paused(paused))
     }
 
-    /// Queues an edit for the next commit, against the `World` then active.
-    /// Commands commit in arrival order, each diffed against the World the
-    /// earlier ones left.
     pub fn command(&self, edit: VoxelEdit) {
-        self.send(Message::Command(edit));
+        self.send(Message::Command(edit))
     }
 
-    /// Hands over a loaded World. The host uploads the activation batch's
-    /// palette before calling this. The sim answers with the batch and then
-    /// readiness, and keeps ticking the current World until it arrives.
     pub fn activate(&self, activation: Activation) {
         self.send(Message::Activation(Box::new(activation)));
     }
 
-    /// Waits for the next push, readiness included.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RecvTimeoutError::Timeout`] when no push arrives in time and
-    /// [`RecvTimeoutError::Disconnected`] once the sim thread has stopped.
     pub fn recv_timeout(&self, timeout: Duration) -> Result<Push, RecvTimeoutError> {
         self.pushes.recv_timeout(timeout)
     }
 
-    /// Takes the next push without waiting.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`TryRecvError::Empty`] when nothing is queued and
-    /// [`TryRecvError::Disconnected`] once the sim thread has stopped.
     pub fn try_recv(&self) -> Result<Push, TryRecvError> {
         self.pushes.try_recv()
-    }
-
-    const fn new(
-        world: Arc<RwLock<World>>,
-        host: mpsc::Sender<Message>,
-        pushes: mpsc::Receiver<Push>,
-        thread: JoinHandle<()>,
-        shutdown: Arc<AtomicBool>,
-    ) -> Self {
-        Self {
-            world,
-            host,
-            pushes,
-            thread: Some(thread),
-            shutdown,
-        }
     }
 
     fn send(&self, message: Message) {
@@ -241,10 +169,12 @@ impl Drop for Handle {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
 
-        let _ = self.host.send(Message::Shutdown);
+        drop(self.host.send(Message::Shutdown));
 
-        if let Some(thread) = self.thread.take()
-            && thread.join().is_err()
+        if self
+            .thread
+            .take()
+            .is_some_and(|thread| thread.join().is_err())
         {
             error!("atlas_rt: the simulation thread panicked");
         }
@@ -255,145 +185,113 @@ struct Runtime {
     world: Arc<RwLock<World>>,
     profile: PlayerProfile,
     parity: ParityPolicy,
-    policy: DrainPolicy,
     materials: PhysicalMaterialTable,
     queue: UpdateQueue,
     tracked: TrackedCoords,
     commands: Vec<VoxelEdit>,
     rule_edits: Vec<VoxelEdit>,
-    rule_overlay: Overlay,
-    emitter: Option<Emitter>,
+    emitter: Option<crate::world::rain::Emitter>,
     tick_count: u64,
-    scheduler: Scheduler,
+    accumulated: Duration,
     player: PlayerState,
-    controller: Controller,
+    controller: super::physics::controller::Controller,
     movement: Vec2,
     pushes: mpsc::Sender<Push>,
     shutdown: Arc<AtomicBool>,
     active: bool,
     paused: bool,
-    snap_pending: bool,
 }
 
 impl Runtime {
-    fn new(
-        world: Arc<RwLock<World>>,
-        profile: PlayerProfile,
-        parity: ParityPolicy,
-        policy: DrainPolicy,
-        pushes: mpsc::Sender<Push>,
-        shutdown: Arc<AtomicBool>,
-    ) -> Self {
-        let scheduler = Scheduler::new(profile.tick_period());
-
-        Self {
-            world,
-            profile,
-            parity,
-            policy,
-            materials: PhysicalMaterialTable::default(),
-            queue: UpdateQueue::default(),
-            tracked: TrackedCoords::default(),
-            commands: Vec::new(),
-            rule_edits: Vec::new(),
-            rule_overlay: Overlay::default(),
-            emitter: None,
-            tick_count: 0,
-            scheduler,
-            player: floor_pose(),
-            controller: Controller::new(),
-            movement: Vec2::ZERO,
-            pushes,
-            shutdown,
-            active: false,
-            paused: false,
-            snap_pending: false,
-        }
-    }
-
-    /// Whether the host has dropped its handle and no queued work is worth
-    /// starting. Checked before each message, between a frame's ticks, and
-    /// inside an activation, so a drop joins without draining the inbox.
-    fn shutting_down(&self) -> bool {
-        self.shutdown.load(Ordering::Acquire)
-    }
-
-    /// Takes one message, and a frame takes the run of frames queued behind it
-    /// as one update. A message that is not a frame ends the run and is handled
-    /// next, in the position it held against the frames.
+    #[expect(
+        clippy::excessive_nesting,
+        reason = "Frame coalescing nests its receive loop under the message loop"
+    )]
     fn run(mut self, inbox: &mpsc::Receiver<Message>) {
         let mut deferred = None;
 
-        loop {
-            let message = match deferred.take() {
-                Some(message) => message,
-                None => match inbox.recv() {
-                    Ok(message) => message,
-                    Err(_) => break,
-                },
-            };
-
-            if self.shutting_down() {
+        while let Some(message) = deferred.take().or_else(|| inbox.recv().ok()) {
+            if self.shutdown.load(Ordering::Acquire) {
                 break;
             }
 
             match message {
-                Message::Frame { elapsed, sample } => {
-                    let (elapsed, sample) =
-                        self.coalesce_frames(inbox, elapsed, sample, &mut deferred);
+                Message::Frame {
+                    mut elapsed,
+                    mut sample,
+                } => {
+                    while !self.shutdown.load(Ordering::Acquire) {
+                        match inbox.try_recv() {
+                            Ok(Message::Frame {
+                                elapsed: next_elapsed,
+                                sample: next_sample,
+                            }) => {
+                                elapsed = elapsed.saturating_add(next_elapsed);
+                                sample.movement = next_sample.movement;
+                                sample.jump_edge = sample.jump_edge.max(next_sample.jump_edge);
+                            }
+                            Ok(message) => {
+                                deferred = Some(message);
+
+                                break;
+                            }
+                            Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+                        }
+                    }
 
                     self.on_frame(elapsed, sample);
                 }
-                Message::Paused(paused) => self.on_paused(paused),
-                Message::Command(command) => self.on_command(command),
-                Message::Activation(activation) => self.on_activation(*activation),
+                Message::Paused(paused) => {
+                    self.paused = paused;
+
+                    if paused {
+                        self.accumulated = Duration::ZERO;
+                        self.controller.discard_jump();
+                        self.movement = Vec2::ZERO;
+                    }
+                }
+                Message::Command(command) => self.commands.push(command),
+                Message::Activation(activation) => {
+                    let activation = *activation;
+
+                    if self.shutdown.load(Ordering::Acquire) {
+                        return;
+                    }
+
+                    self.materials = activation.materials;
+                    let outgoing = std::mem::take(&mut self.tracked);
+                    let mut guard = self.world.write().unwrap_or_else(PoisonError::into_inner);
+
+                    *guard = activation.world;
+                    self.queue.seed(
+                        &guard,
+                        &self.materials,
+                        activation.granular_cells.as_deref(),
+                    );
+
+                    let planned = plan_load(activation.snapshots, &outgoing);
+                    let player = pose(&guard, self.profile, &self.materials, &self.queue);
+
+                    drop(guard);
+
+                    if self.shutdown.load(Ordering::Acquire) {
+                        return;
+                    }
+
+                    self.tracked = planned.tracked;
+                    self.tracked.extend(activation.tracked);
+                    self.player = player;
+                    self.emitter = activation.emitter;
+                    self.tick_count = 0;
+                    self.accumulated = Duration::ZERO;
+                    self.controller = super::physics::controller::Controller::new();
+                    self.active = true;
+
+                    drop(self.pushes.send(Push::ActivationBatch(planned.snapshots)));
+                    drop(self.pushes.send(Push::Ready { player }));
+                }
                 Message::Shutdown => break,
             }
-        }
-    }
-
-    /// Merges the run of frame messages already queued behind the first one
-    /// into a single update: the elapsed times sum, the newest movement wins,
-    /// and the newest jump edge of the run survives, so a press released
-    /// inside the run still reaches the controller. The first message that is
-    /// not a frame ends the run and is left in `deferred` for the next turn,
-    /// so only consecutive frames ever merge.
-    fn coalesce_frames(
-        &self,
-        inbox: &mpsc::Receiver<Message>,
-        mut elapsed: Duration,
-        mut sample: InputSample,
-        deferred: &mut Option<Message>,
-    ) -> (Duration, InputSample) {
-        while !self.shutting_down() {
-            match inbox.try_recv() {
-                Ok(Message::Frame {
-                    elapsed: next_elapsed,
-                    sample: next_sample,
-                }) => {
-                    elapsed = elapsed.saturating_add(next_elapsed);
-                    sample.movement = next_sample.movement;
-                    sample.jump_edge = sample.jump_edge.max(next_sample.jump_edge);
-                }
-                Ok(message) => {
-                    *deferred = Some(message);
-
-                    break;
-                }
-                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
-            }
-        }
-
-        (elapsed, sample)
-    }
-
-    const fn on_paused(&mut self, paused: bool) {
-        self.paused = paused;
-
-        if paused {
-            self.scheduler.reset();
-            self.controller.discard_jump();
-            self.movement = Vec2::ZERO;
         }
     }
 
@@ -408,176 +306,68 @@ impl Runtime {
 
         self.movement = sample.movement;
 
-        self.scheduler.advance(elapsed);
+        self.accumulated = self.accumulated.saturating_add(elapsed);
 
-        let (ticks, discarded) = self.scheduler.take_due();
+        let period = self.profile.tick_period().as_nanos();
+        let owed = self.accumulated.as_nanos() / period;
+        let ticks = owed.min(5) as u32;
+        let discarded = u64::try_from(owed - u128::from(ticks)).unwrap_or(u64::MAX);
 
-        if ticks == 0 {
-            return;
-        }
-
-        let mut snap = mem::take(&mut self.snap_pending);
+        self.accumulated = Duration::from_nanos((self.accumulated.as_nanos() % period) as u64);
 
         for index in 0..ticks {
-            if self.shutting_down() {
+            if self.shutdown.load(Ordering::Acquire) {
                 return;
             }
 
-            let report = self.tick(if index == 0 { discarded } else { 0 });
+            let started = Instant::now();
+            let guard = self.world.read().unwrap_or_else(PoisonError::into_inner);
+            let mut queue = std::mem::take(&mut self.queue);
 
-            let push = Push::Tick(TickEnd {
-                player: self.player,
-                remainder: self.scheduler.remainder(),
-                snap,
-                report,
-            });
+            {
+                let field = super::physics::field::Field::new(&guard, &self.materials, &queue);
 
-            let _ = self.pushes.send(push);
+                self.controller.advance(
+                    &field,
+                    &mut self.player,
+                    self.profile,
+                    self.movement,
+                    started,
+                );
+            }
 
-            snap = false;
-        }
-    }
-
-    /// One tick: the player moves and the voxel rules drain the queue under
-    /// the read lock, then the pending edits and the emitter's grains commit
-    /// under the write lock.
-    fn tick(&mut self, discarded: u64) -> UpdateReport {
-        let (evaluated, processed) = self.evaluate();
-        let (committed, batch, emission) = self.commit();
-
-        self.tick_count = self.tick_count.saturating_add(1);
-
-        UpdateReport {
-            batch,
-            discarded,
-            processed,
-            queued: self.queue.len(),
-            emission,
-            tick_time: evaluated,
-            commit_time: committed,
-        }
-    }
-
-    fn on_command(&mut self, edit: VoxelEdit) {
-        self.commands.push(edit);
-    }
-
-    fn on_activation(&mut self, activation: Activation) {
-        if self.shutting_down() {
-            return;
-        }
-
-        let Activation {
-            world,
-            snapshots,
-            tracked,
-            materials,
-            granular_cells,
-            emitter,
-        } = activation;
-
-        let outgoing = mem::take(&mut self.tracked);
-        let shared = Arc::clone(&self.world);
-
-        self.materials = materials;
-
-        let (planned, player) = {
-            let mut guard = shared.write().unwrap_or_else(PoisonError::into_inner);
-
-            *guard = world;
-
-            self.queue
-                .seed(&guard, &self.materials, granular_cells.as_deref());
-
-            let planned = plan_load(snapshots, &outgoing);
-            let player = pose(&guard, self.profile, &self.materials, &self.queue);
+            let (edits, processed) = rules::drain(&guard, &self.materials, &mut queue, self.parity);
 
             drop(guard);
 
-            (planned, player)
-        };
+            self.queue = queue;
+            self.rule_edits = edits;
+            let evaluated = started.elapsed();
+            let (committed, batch, emission) = self.commit();
 
-        if self.shutting_down() {
-            return;
+            let report = UpdateReport {
+                batch,
+                discarded: if index == 0 { discarded } else { 0 },
+                processed,
+                queued: self.queue.len(),
+                emission,
+                tick_time: evaluated,
+                commit_time: committed,
+            };
+
+            self.tick_count += 1;
+
+            drop(self.pushes.send(Push::Tick(TickEnd {
+                player: self.player,
+                remainder: self.accumulated,
+                snap: index == 0 && self.tick_count == 1,
+                report,
+            })));
         }
-
-        self.tracked = planned.tracked;
-        self.tracked.extend(tracked);
-        self.player = player;
-        self.emitter = emitter;
-        self.tick_count = 0;
-        self.scheduler.reset();
-        self.controller.reset();
-        self.active = true;
-        self.snap_pending = true;
-
-        let _ = self.pushes.send(Push::ActivationBatch(planned.snapshots));
-        let _ = self.pushes.send(Push::Ready { player });
     }
 
-    /// Runs one tick's movement on the player and one drain of the rule
-    /// queue on the same read lock, so the rules read one immutable view of
-    /// the World for the whole tick and hand back a pending edit list. A tick
-    /// drains every cell the queue holds, so the rules advance the whole World
-    /// as one step and a scene that costs more than a frame period makes the
-    /// World's rate fall rather than advancing it partially. Returns the
-    /// window's duration and the queued cells the drain evaluated. The window
-    /// starts before the lock is taken, so it carries any wait for a host
-    /// reader and stamps the jump deadline.
-    fn evaluate(&mut self) -> (Duration, usize) {
-        let started = Instant::now();
-        let shared = Arc::clone(&self.world);
-
-        let guard = shared.read().unwrap_or_else(PoisonError::into_inner);
-        let mut queue = mem::take(&mut self.queue);
-
-        {
-            let field = Field::new(&guard, &self.materials, &queue);
-
-            self.controller.advance(
-                &field,
-                &mut self.player,
-                self.profile,
-                self.movement,
-                started,
-            );
-        }
-
-        let drained = rules::drain(
-            &guard,
-            &self.materials,
-            &mut queue,
-            self.parity,
-            self.policy,
-        );
-
-        drop(guard);
-
-        self.queue = queue;
-        self.rule_edits = drained.edits;
-        self.rule_overlay = drained.overlay;
-
-        (started.elapsed(), drained.processed)
-    }
-
-    /// Applies the rule edits as one batch and then every queued command as
-    /// its own batch, in arrival order, all under one write lock, so a later
-    /// command diffs against the World the earlier ones left. The emitter then
-    /// plants its grains against the World those left.
-    ///
-    /// The rule batch writes whole every chunk the drain moved enough cells in,
-    /// so the snapshot list it hands back is the per-cell path's, chunk for
-    /// chunk. The batches of a tick merge into one snapshot list, the last
-    /// snapshot per Micro-chunk winning. A failed rule batch reseeds the queue
-    /// from the World it left behind; a failed command is logged and dropped.
-    /// The measured window starts before the lock is taken, so it carries any
-    /// wait for a host reader.
     fn commit(&mut self) -> (Duration, Option<Vec<MicroChunkSnapshot>>, Emission) {
-        if self.rule_edits.is_empty()
-            && self.rule_overlay.is_empty()
-            && self.commands.is_empty()
-            && self.emitter.is_none()
-        {
+        if self.rule_edits.is_empty() && self.commands.is_empty() && self.emitter.is_none() {
             return (Duration::ZERO, None, Emission::default());
         }
 
@@ -588,185 +378,147 @@ impl Runtime {
 
         {
             let mut guard = shared.write().unwrap_or_else(PoisonError::into_inner);
-            let rules = mem::take(&mut self.rule_edits);
-            let overlay = mem::take(&mut self.rule_overlay);
+            let rules = std::mem::take(&mut self.rule_edits);
 
-            if !rules.is_empty() || !overlay.is_empty() {
-                let outcome = commit::commit_drain(
-                    &mut guard,
-                    &rules,
-                    &overlay,
-                    REWRITE_THRESHOLD,
-                    &self.tracked,
-                );
+            if !rules.is_empty()
+                && let Err(error) = self.apply_edits(&mut guard, &rules, &mut merged, false)
+            {
+                self.queue.seed(&guard, &self.materials, None);
+                debug_assert!(false, "a rule edit left the lattice: {error}");
+                error!("atlas_rt: dropped a failed rule batch: {error}");
+            }
 
-                if outcome.is_err() {
-                    self.queue.seed(&guard, &self.materials, None);
+            for command in std::mem::take(&mut self.commands) {
+                if command.disagrees_with(&guard)
+                    && let Err(error) = self.apply_edits(&mut guard, &[command], &mut merged, true)
+                {
+                    error!("atlas_rt: dropped a failed command batch: {error}");
                 }
+            }
 
-                debug_assert!(
-                    outcome.is_ok(),
-                    "a rule edit left the lattice between validation and commit: {outcome:?}"
-                );
+            emission = if let Some(emitter) = self.emitter.as_ref() {
+                let planted = emitted(self.tick_count, emitter);
+                let mut emission = Emission::default();
+                let edits: Vec<VoxelEdit> = planted
+                    .into_iter()
+                    .filter_map(|position| {
+                        let occupied = guard.get_voxel(&position).is_some();
 
-                match outcome {
-                    Ok(batch) => {
-                        self.tracked = batch.tracked;
-                        merged.merge(batch.snapshots);
+                        emission.skipped += occupied as usize;
+
+                        (!occupied).then_some(VoxelEdit {
+                            position,
+                            change: VoxelChange::Set(
+                                crate::world::vocabulary::Material::Sand.index(),
+                            ),
+                        })
+                    })
+                    .collect();
+
+                if !edits.is_empty() {
+                    match self.apply_edits(&mut guard, &edits, &mut merged, true) {
+                        Ok(()) => emission.emitted = edits.len(),
+                        Err(error) => error!("atlas_rt: dropped a failed rain batch: {error}"),
                     }
-                    Err(error) => error!("atlas_rt: dropped a failed rule batch: {error}"),
                 }
-            }
 
-            for command in mem::take(&mut self.commands) {
-                self.apply_command(&mut guard, command, &mut merged);
-            }
-
-            emission = self.emit(&mut guard, &mut merged);
-
-            drop(guard);
+                emission
+            } else {
+                Emission::default()
+            };
         }
 
         let elapsed = started.elapsed();
-        let pushed = (!merged.is_empty()).then(|| merged.into_vec());
+        let pushed = (!merged.merged.is_empty()).then_some(merged.merged);
 
         (elapsed, pushed, emission)
     }
 
-    /// Plants the tick's grains from the emitter, after the rule edits and the
-    /// commands, so a hole the pile has reached is skipped rather than cleared.
-    /// Each planted cell is woken the way a host edit is, so the following
-    /// tick's drain serves it.
-    fn emit(&mut self, guard: &mut World, merged: &mut SnapshotFold) -> Emission {
-        let Some(emitter) = self.emitter.as_ref() else {
-            return Emission::default();
-        };
+    fn apply_edits(
+        &mut self,
+        guard: &mut World,
+        edits: &[VoxelEdit],
+        merged: &mut SnapshotFold,
+        wake_edited: bool,
+    ) -> std::result::Result<(), EditError> {
+        let batch = edit_world(guard, edits, &self.tracked)?;
 
-        let planted = rain::emitted(self.tick_count, emitter);
-        let sand = Material::Sand.index();
-        let mut emission = Emission::default();
-        let mut edits: Vec<VoxelEdit> = Vec::with_capacity(planted.len());
+        self.tracked = batch.tracked;
+        merged.merge(batch.snapshots);
 
-        for position in planted {
-            if guard.get_voxel(&position).is_some() {
-                emission.skipped = emission.skipped.saturating_add(1);
-
-                continue;
-            }
-
-            edits.push(VoxelEdit {
-                position,
-                change: VoxelChange::Set(sand),
-            });
+        if wake_edited {
+            edits
+                .iter()
+                .flat_map(|edit| {
+                    (0..4).map(move |height| edit.position.with_y(edit.position.y + height))
+                })
+                .filter(|cell| crate::world::grid::in_lattice(*cell))
+                .for_each(|cell| self.queue.wake(cell));
         }
 
-        if edits.is_empty() {
-            return emission;
-        }
-
-        match edit_world(guard, &edits, &self.tracked) {
-            Ok(batch) => {
-                self.tracked = batch.tracked;
-                merged.merge(batch.snapshots);
-
-                for edit in &edits {
-                    self.wake(edit.position);
-                }
-
-                emission.emitted = edits.len();
-            }
-            Err(error) => error!("atlas_rt: dropped a failed rain batch: {error}"),
-        }
-
-        emission
-    }
-
-    /// Diffs one command against the World it will land in and applies what
-    /// the diff asks for, folding the snapshots into `merged`. A command
-    /// that fails validation, or that changes nothing, leaves the World,
-    /// the tracked set, and the queue alone.
-    fn apply_command(&mut self, guard: &mut World, edit: VoxelEdit, merged: &mut SnapshotFold) {
-        if !edit.disagrees_with(guard) {
-            return;
-        }
-
-        let edits = [edit];
-
-        match edit_world(guard, &edits, &self.tracked) {
-            Ok(batch) => {
-                self.tracked = batch.tracked;
-                merged.merge(batch.snapshots);
-
-                for edit in &edits {
-                    self.wake(edit.position);
-                }
-            }
-            Err(error) => error!("atlas_rt: dropped a failed command batch: {error}"),
-        }
-    }
-
-    /// Queues the edited cell and the three above it, so the rule queue sees
-    /// what a host edit moved without scanning the World. Cells above the
-    /// lattice are skipped.
-    fn wake(&mut self, cell: IVec3) {
-        for height in 0..4 {
-            let woken = cell.with_y(cell.y.saturating_add(height));
-
-            if in_lattice(woken) {
-                self.queue.wake(woken);
-            }
-        }
+        Ok(())
     }
 }
 
-/// Folds a tick's batches into one snapshot list, keyed by Micro-chunk so a
-/// chunk edited more than once reaches the renderer once, in its final state.
+pub(super) fn emitted(tick: u64, emitter: &crate::world::rain::Emitter) -> Vec<IVec3> {
+    let interval = emitter.interval.max(1);
+    let phase = tick % interval;
+    let mut ranked: Vec<(u64, usize)> = emitter
+        .cells
+        .iter()
+        .enumerate()
+        .filter_map(|(index, _)| {
+            let cell = index as u64;
+
+            (mix(cell) % interval == phase).then_some((mix(tick ^ mix(cell)), index))
+        })
+        .collect();
+
+    ranked.sort_unstable();
+    ranked.truncate(emitter.per_tick);
+
+    ranked
+        .into_iter()
+        .map(|(_, index)| emitter.cells[index])
+        .collect()
+}
+
+const fn mix(value: u64) -> u64 {
+    let first = (value ^ (value >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let second = (first ^ (first >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+
+    second ^ (second >> 31)
+}
+
 #[derive(Default)]
 pub(super) struct SnapshotFold {
-    merged: Vec<MicroChunkSnapshot>,
-    slots: FxHashMap<IVec3, usize>,
+    pub(super) merged: Vec<MicroChunkSnapshot>,
+    slots: rustc_hash::FxHashMap<IVec3, usize>,
 }
 
 impl SnapshotFold {
-    /// Folds one batch in, the last snapshot per Micro-chunk winning. A chunk
-    /// already folded keeps its place, so the output order is the order the
-    /// chunks were first touched, the order the linear scan it replaced kept.
     pub(super) fn merge(&mut self, snapshots: Vec<MicroChunkSnapshot>) {
         for snapshot in snapshots {
-            match self.slots.entry(snapshot.global_coords) {
-                Entry::Occupied(slot) => {
-                    let previous = self.merged.get_mut(*slot.get());
+            let coords = snapshot.global_coords;
 
-                    debug_assert!(previous.is_some(), "a fold slot always names a snapshot");
-
-                    if let Some(previous) = previous {
-                        *previous = snapshot;
-                    }
-                }
-                Entry::Vacant(slot) => {
-                    slot.insert(self.merged.len());
-                    self.merged.push(snapshot);
-                }
+            if let Some(&index) = self.slots.get(&coords) {
+                self.merged[index] = snapshot;
+            } else {
+                self.slots.insert(coords, self.merged.len());
+                self.merged.push(snapshot);
             }
         }
-    }
-
-    pub(super) const fn is_empty(&self) -> bool {
-        self.merged.is_empty()
-    }
-
-    pub(super) fn into_vec(self) -> Vec<MicroChunkSnapshot> {
-        self.merged
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
     use crate::world::micro::MicroChunk;
+    use crate::world::rain::Emitter;
 
-    /// A local xorshift so the fold oracle test can collide coordinates across
-    /// batches without reaching into the World test support.
     fn below(state: &mut u64, bound: u64) -> u64 {
         *state ^= *state << 13;
         *state ^= *state >> 7;
@@ -788,7 +540,6 @@ mod tests {
         }
     }
 
-    /// The linear scan the map replaced: first-touch order, last write wins.
     fn merge_linear(merged: &mut Vec<MicroChunkSnapshot>, snapshots: Vec<MicroChunkSnapshot>) {
         for snapshot in snapshots {
             if let Some(slot) = merged
@@ -809,7 +560,7 @@ mod tests {
         fold.merge(vec![snapshot(0, 0, 1), snapshot(8, 0, 2)]);
         fold.merge(vec![snapshot(0, 0, 3)]);
 
-        let merged = fold.into_vec();
+        let merged = fold.merged;
 
         assert_eq!(merged.len(), 2, "the chunk reaches the renderer once");
         assert_eq!(
@@ -855,7 +606,92 @@ mod tests {
                 merge_linear(&mut oracle, batch);
             }
 
-            assert_eq!(fold.into_vec(), oracle, "case {case}");
+            assert_eq!(fold.merged, oracle, "case {case}");
+        }
+    }
+
+    const CELLS: usize = 800;
+    const PER_TICK: usize = 128;
+    const INTERVAL: u64 = 2;
+
+    fn emitter() -> Emitter {
+        let cells = (0..CELLS)
+            .map(|index| {
+                let across = i32::try_from(index % 32).unwrap_or(0);
+                let down = i32::try_from(index / 32).unwrap_or(0);
+
+                IVec3::new(across, 0, down)
+            })
+            .collect();
+
+        Emitter {
+            cells,
+            interval: INTERVAL,
+            per_tick: PER_TICK,
+        }
+    }
+
+    fn planted(tick: u64) -> HashSet<IVec3> {
+        emitted(tick, &emitter()).into_iter().collect()
+    }
+
+    #[test]
+    fn a_tick_plants_the_per_tick_count() {
+        let emitter = emitter();
+
+        for tick in 0..64u64 {
+            let cells = emitted(tick, &emitter);
+
+            assert_eq!(
+                cells.len(),
+                PER_TICK,
+                "tick {tick} planted {} cells",
+                cells.len()
+            );
+            assert_eq!(
+                cells.iter().collect::<HashSet<_>>().len(),
+                PER_TICK,
+                "tick {tick} planted a cell twice"
+            );
+        }
+    }
+
+    #[test]
+    fn no_cell_is_planted_on_two_consecutive_ticks() {
+        for tick in 0..64u64 {
+            let now = planted(tick);
+            let next = planted(tick.saturating_add(1));
+
+            assert!(
+                now.is_disjoint(&next),
+                "a cell fired on ticks {tick} and {}",
+                tick.saturating_add(1)
+            );
+        }
+    }
+
+    #[test]
+    fn every_cell_is_planted_within_a_window() {
+        let mut seen: HashSet<IVec3> = HashSet::new();
+
+        for tick in 0..512u64 {
+            seen.extend(emitted(tick, &emitter()));
+        }
+
+        assert_eq!(
+            seen.len(),
+            CELLS,
+            "{} of the emitter's {CELLS} cells never fired",
+            CELLS.saturating_sub(seen.len())
+        );
+    }
+
+    #[test]
+    fn the_same_tick_plants_the_same_cells() {
+        let emitter = emitter();
+
+        for tick in [0u64, 1, 7, 63, 200] {
+            assert_eq!(emitted(tick, &emitter), emitted(tick, &emitter));
         }
     }
 }

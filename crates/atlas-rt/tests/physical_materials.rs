@@ -73,37 +73,13 @@ impl Drop for Fixture {
     }
 }
 
-/// The world file the loader reads, with its sibling override beside it.
-struct WorldFile {
-    path: PathBuf,
-}
-
-impl WorldSource for WorldFile {
-    fn name(&self) -> String {
-        self.path.display().to_string()
-    }
-
-    fn read(&self) -> Result<Vec<u8>, String> {
-        std::fs::read(&self.path).map_err(|error| error.to_string())
-    }
-
-    fn filesystem_path(&self) -> Option<PathBuf> {
-        Some(self.path.clone())
-    }
-}
-
 /// Loads one world through the real job and hands back the work it produces
 /// with the status it settles at.
 fn load(path: &Path) -> (SuppliedWorld, Status) {
     let mut job = WorldUpdateJob::new();
 
-    job.load(
-        Box::new(WorldFile {
-            path: path.to_path_buf(),
-        }),
-        0,
-    )
-    .unwrap_or_else(|error| panic!("the load was refused: {error:?}"));
+    job.load(WorldSource::file(path, path.display().to_string()), 0)
+        .unwrap_or_else(|error| panic!("the load was refused: {error:?}"));
 
     let deadline = Instant::now() + Duration::from_secs(5);
 

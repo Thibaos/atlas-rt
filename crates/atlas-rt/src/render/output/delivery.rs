@@ -9,118 +9,85 @@ use vulkano::{
     image::{Image, ImageCreateInfo, ImageType, ImageUsage, sys::RawImage},
     memory::{
         DedicatedAllocation, ExternalMemoryHandleType, ExternalMemoryHandleTypes,
-        MemoryAllocateInfo, MemoryPropertyFlags, MemoryRequirements, ResourceMemory,
+        MemoryAllocateInfo, MemoryPropertyFlags, ResourceMemory,
     },
 };
 
 pub use vulkano::memory::DeviceMemory;
 
-use vulkano_taskgraph::{Id, resource::Resources};
+use vulkano_taskgraph::Id;
 
 use crate::render::context::RenderContext;
 
 pub const SLOT_COUNT: usize = 3;
 pub const DELIVERY_FORMAT: Format = Format::R16G16B16A16_SFLOAT;
 
-fn delivery_usage() -> ImageUsage {
-    ImageUsage::STORAGE | ImageUsage::SAMPLED | ImageUsage::TRANSFER_SRC
-}
+const EXPORT_HANDLE_TYPES: ExternalMemoryHandleTypes = if cfg!(windows) {
+    ExternalMemoryHandleTypes::OPAQUE_WIN32
+} else if cfg!(unix) {
+    ExternalMemoryHandleTypes::OPAQUE_FD
+} else {
+    ExternalMemoryHandleTypes::empty()
+};
 
-pub struct DeliveryRing {
-    physical: Vec<Id<Image>>,
-    extent: [u32; 2],
-}
-
-const fn slot_extent(extent: [u32; 2]) -> [u32; 3] {
-    [extent[0], extent[1], 1]
-}
-
-fn delivery_create_info(extent: [u32; 2]) -> ImageCreateInfo<'static> {
-    ImageCreateInfo {
-        image_type: ImageType::Dim2d,
-        format: DELIVERY_FORMAT,
-        extent: slot_extent(extent),
-        usage: delivery_usage(),
-        external_memory_handle_types: export_handle_types(),
-        ..ImageCreateInfo::default()
-    }
-}
-
-fn exportable_memory_type_indices(
+pub(crate) fn allocate_ring(
     gpu: &RenderContext,
-    requirements: &MemoryRequirements,
-) -> Vec<u32> {
-    let types = &gpu
-        .device
-        .physical_device()
-        .memory_properties()
-        .memory_types;
+    extent: [u32; 2],
+) -> anyhow::Result<Vec<Id<Image>>> {
+    (0..SLOT_COUNT)
+        .map(|_| {
+            let raw = RawImage::try_new(
+                &gpu.device,
+                &ImageCreateInfo {
+                    image_type: ImageType::Dim2d,
+                    format: DELIVERY_FORMAT,
+                    extent: [extent[0], extent[1], 1],
+                    usage: ImageUsage::STORAGE | ImageUsage::SAMPLED | ImageUsage::TRANSFER_SRC,
+                    external_memory_handle_types: EXPORT_HANDLE_TYPES,
+                    ..ImageCreateInfo::default()
+                },
+            )?;
+            let requirements = raw
+                .memory_requirements()
+                .first()
+                .copied()
+                .context("delivery image reports no memory requirements")?;
+            let memory = gpu
+                .device
+                .physical_device()
+                .memory_properties()
+                .memory_types
+                .iter()
+                .enumerate()
+                .filter_map(|(index, memory_type)| {
+                    (memory_type
+                        .property_flags
+                        .intersects(MemoryPropertyFlags::DEVICE_LOCAL)
+                        && requirements.memory_type_bits & (1u32 << index) != 0)
+                        .then_some(index as u32)
+                })
+                .find_map(|index| {
+                    let allocate_info = MemoryAllocateInfo {
+                        allocation_size: requirements.layout.size(),
+                        memory_type_index: index,
+                        dedicated_allocation: Some(DedicatedAllocation::Image(&raw)),
+                        export_handle_types: EXPORT_HANDLE_TYPES,
+                        ..MemoryAllocateInfo::default()
+                    };
+                    DeviceMemory::try_allocate(&gpu.device, &allocate_info).ok()
+                })
+                .context(
+                    "no device-local memory type accepted the dedicated delivery allocation",
+                )?;
+            let image = raw
+                .try_bind_memory([ResourceMemory::new_dedicated(memory)])
+                .map_err(|(err, _raw, _allocations)| anyhow::anyhow!("{err:?}"))?;
 
-    types
-        .iter()
-        .enumerate()
-        .filter_map(|(index, memory_type)| {
-            let index = u32::try_from(index).ok()?;
-
-            (memory_type
-                .property_flags
-                .intersects(MemoryPropertyFlags::DEVICE_LOCAL)
-                && requirements.memory_type_bits & 1_u32.checked_shl(index).unwrap_or(0) != 0)
-                .then_some(index)
+            Ok(gpu.resources.add_image(Arc::new(image)))
         })
         .collect()
 }
 
-const fn export_handle_types() -> ExternalMemoryHandleTypes {
-    if cfg!(windows) {
-        ExternalMemoryHandleTypes::OPAQUE_WIN32
-    } else if cfg!(unix) {
-        ExternalMemoryHandleTypes::OPAQUE_FD
-    } else {
-        ExternalMemoryHandleTypes::empty()
-    }
-}
-
-fn allocate_slot(gpu: &RenderContext, extent: [u32; 2]) -> anyhow::Result<Arc<Image>> {
-    let raw = RawImage::try_new(&gpu.device, &delivery_create_info(extent))?;
-    let requirements = raw
-        .memory_requirements()
-        .iter()
-        .copied()
-        .next()
-        .context("delivery image reports no memory requirements")?;
-
-    let mut memory = None;
-
-    for index in exportable_memory_type_indices(gpu, &requirements) {
-        let allocate_info = MemoryAllocateInfo {
-            allocation_size: requirements.layout.size(),
-            memory_type_index: index,
-            dedicated_allocation: Some(DedicatedAllocation::Image(&raw)),
-            export_handle_types: export_handle_types(),
-            ..MemoryAllocateInfo::default()
-        };
-
-        if let Ok(allocated) = DeviceMemory::try_allocate(&gpu.device, &allocate_info) {
-            memory = Some(allocated);
-
-            break;
-        }
-    }
-
-    let memory =
-        memory.context("no device-local memory type accepted the dedicated delivery allocation")?;
-
-    let image = raw
-        .try_bind_memory([ResourceMemory::new_dedicated(memory)])
-        .map_err(|(err, _raw, _allocations)| anyhow::anyhow!("{err:?}"))?;
-
-    Ok(Arc::new(image))
-}
-
-/// # Errors
-///
-/// Returns an error if `get_memory_win32_handle_khr` call returned an error
 #[cfg(windows)]
 pub fn export_win32_handle(memory: &DeviceMemory) -> anyhow::Result<vk::HANDLE> {
     let info_vk = vk::MemoryGetWin32HandleInfoKHR::default()
@@ -146,83 +113,4 @@ pub fn export_win32_handle(memory: &DeviceMemory) -> anyhow::Result<vk::HANDLE> 
 #[cfg(not(windows))]
 pub fn export_win32_handle(_memory: &DeviceMemory) -> anyhow::Result<std::ffi::c_void> {
     anyhow::bail!("win32 export requires windows")
-}
-
-/// # Errors
-///
-/// Returns an error if delivery image memory is not bound
-pub fn delivery_memory(
-    resources: &Resources,
-    physical_id: Id<Image>,
-) -> anyhow::Result<Arc<DeviceMemory>> {
-    let image = resources.image(physical_id).image().clone();
-
-    match image.memory() {
-        vulkano::image::ImageMemory::Normal(memories) => memories
-            .iter()
-            .next()
-            .map(|memory| memory.device_memory().clone())
-            .context("delivery image has no bound memory"),
-        _ => anyhow::bail!("delivery image is not backed by bound memory"),
-    }
-}
-
-impl DeliveryRing {
-    /// # Errors
-    ///
-    /// Returns an error image allocation failed
-    pub fn new(gpu: &RenderContext, extent: [u32; 2]) -> anyhow::Result<Self> {
-        let physical = (0..SLOT_COUNT)
-            .map(|_| {
-                let image = allocate_slot(gpu, extent)?;
-                Ok(gpu.resources.add_image(image))
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
-
-        Ok(Self { physical, extent })
-    }
-
-    /// # Errors
-    ///
-    /// Returns an error if image allocation failed
-    pub fn recreate(&mut self, gpu: &RenderContext, extent: [u32; 2]) -> anyhow::Result<()> {
-        if extent == self.extent {
-            return Ok(());
-        }
-
-        let mut batch = gpu.resources.create_deferred_batch();
-
-        for id in &self.physical {
-            batch.destroy_image(*id);
-        }
-
-        batch.enqueue();
-
-        *self = Self {
-            physical: (0..SLOT_COUNT)
-                .map(|_| {
-                    let image = allocate_slot(gpu, extent)?;
-                    Ok(gpu.resources.add_image(image))
-                })
-                .collect::<anyhow::Result<Vec<_>>>()?,
-            extent,
-        };
-
-        Ok(())
-    }
-
-    #[must_use]
-    pub const fn extent(&self) -> [u32; 2] {
-        self.extent
-    }
-
-    /// # Errors
-    ///
-    /// Returns an error if slot at index does not exist
-    pub fn physical_id(&self, slot: usize) -> anyhow::Result<Id<Image>> {
-        self.physical
-            .get(slot)
-            .copied()
-            .context("delivery slot out of range")
-    }
 }

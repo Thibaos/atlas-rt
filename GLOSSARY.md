@@ -6,13 +6,11 @@ vulkano). Renders sparse voxel worlds loaded from .vox files.
 ## Language
 
 **World**:
-The scene loaded from a .vox file: a sparse set of occupied voxels, held as a
-flat table of 4096 Region slots indexed by region id, plus a 256-color palette.
-A Region stores its content per Micro-chunk as an Occupancy mask followed by the
-Material indices of that Micro-chunk's occupied cells, which is the same shape
-the Voxel pool uses. The single source of truth for voxel content: a load
-constructs one, the Voxel edit path is the only later mutation, and the renderer
-holds only packed regions built from its Snapshots.
+The scene loaded from a .vox file or generated: an ordered map from
+Micro-chunk origins to their Occupancy masks and Material indices, plus a
+256-color Palette. The single source of truth for voxel content: a load or
+Generation constructs one, the Voxel edit path is the only later mutation, and
+the renderer holds only packed Regions built from its Snapshots.
 _Avoid_: Scene, level, map
 
 **Lattice**:
@@ -87,11 +85,11 @@ decides which of its 512 cells exist.
 _Avoid_: cell
 
 **Region**:
-The unit both the World stores by and the renderer traces: 32^3 micro-chunks
-(256^3 voxels). The TLAS holds one instance per region and a region's structure
-exists only while it holds >=1 non-empty Micro-chunk. In the World, one region
-slot holds an index over its micro-chunks plus a blob of their Occupancy masks
-and Materials, and a region that has never held a voxel costs nothing.
+The renderer's unit: 32^3 Micro-chunks (256^3 voxels). The TLAS holds one
+instance per region, and a region's structure exists only while it holds at
+least one non-empty Micro-chunk. The World does not partition itself by Region.
+It stores one entry per non-empty Micro-chunk, and the renderer groups Snapshots
+into Regions while packing.
 _Avoid_: Super-chunk, block
 
 ## Voxel storage
@@ -344,9 +342,10 @@ failed Init probe or a runtime failure at a frame boundary.
 _Avoid_: fallback mode, software rendering
 
 **Publish**:
-The worker marking a Delivery slot finished: the frame's submission completed
-under the bounded fence wait, covering the exit transition (zero-copy) or the
-readback copy (CPU fallback). The coordinator wraps only published slots.
+The extension marking a Delivery slot finished when `run_frame` returns: the
+frame's submission completed under the bounded fence wait, covering the exit
+transition (zero-copy) or the readback copy (CPU fallback). The main thread
+wraps only published slots.
 _Avoid_: commit, flush, signal
 
 **Applied generation**:
@@ -357,13 +356,13 @@ carries its batch from one built earlier, which is what a job completes on.
 _Avoid_: content version (that is the delivery gate's), frame counter
 
 **Wrap**:
-The coordinator adopting the newest published Delivery slot as the sampled
+The main thread adopting the newest published Delivery slot as the sampled
 texture at frame_post_draw. Pause freezes by finding nothing new to wrap; the
 canvas keeps sampling the previous Wrap.
 _Avoid_: swap, flip, handoff
 
 **Rewrite gate**:
-The rule that a Delivery slot is rewritten only three coordinator ticks after
+The rule that a Delivery slot is rewritten only three main-thread ticks after
 its Wrap. Godot's own frame-slot stall makes the count sound at
 frame_queue_size 2; it stands in for a cross-device fence, which cannot exist
 through Godot's public RD API.
@@ -427,23 +426,19 @@ One advance of the voxel rules and player movement. Player movement resolves
 first, then voxel rules. Input is sampled outside the tick and consumed by the
 controller during the tick. A tick drains the whole Update queue, so its rate
 falls below the profile's when a tick costs more than a frame period, and the
-World never advances partially to keep up. The drain holds each touched chunk's
-post-tick state in an overlay, and the commit writes a chunk whole when it moved
-more than 4 cells, dropping the per-cell edits that entry already holds. Each
-tick reaches the host as it finishes, so an update that runs several shows every
-one of them.
+World never advances partially to keep up. The drain holds each touched cell's
+post-tick state in an overlay as it moves it, and the commit applies the
+resulting per-cell edits through `edit_world`. Each tick reaches the host as it
+finishes, so an update that runs several shows every one of them.
 _Avoid_: physics frame, render frame
 
 **Update queue**:
-The cells the voxel rules have not evaluated yet, held as one 512-bit mask per
-Micro-chunk: byte `y * 8 + x` holds the z bits of one (y, x), the transpose of
-the store's byte `y + 8z`, so a chunk's 64 bytes yield its cells in ascending
-y, then x, then z, the order a tick drains them. Settled means absent, so a
-Falling granular cell blocks the player only while the queue holds it. A tick
-serves every cell the queue holds, so a grain moves at most one cell a tick and
-a cell whose support changes is served in the next tick. A tick may serve a
-maximal run of chunks whose grains all fall straight down as one mask write per
-chunk, and the per-cell pass moves whatever crosses a run boundary.
+The cells the voxel rules have not evaluated yet, held as two ordered sets of
+cell coordinates, ready and next, sorted by y, then x, then z. A tick drains
+ready; a cell whose support changes or that moves enters next; when ready is
+empty, the next tick swaps next into ready. Settled means absent, so a Falling
+granular cell blocks the player only while the queue holds it. A tick serves
+every cell the queue holds, so a grain moves at most one cell a tick.
 _Avoid_: dirty list, work list
 
 **Input sample**:

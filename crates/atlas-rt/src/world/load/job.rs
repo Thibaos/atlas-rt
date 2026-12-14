@@ -1,80 +1,28 @@
 use std::{
-    fmt,
-    panic::{AssertUnwindSafe, catch_unwind},
-    sync::{
-        Arc, Mutex, MutexGuard,
-        atomic::{AtomicU8, Ordering},
-        mpsc,
-    },
-    thread::{JoinHandle, spawn},
+    sync::{Arc, Mutex, MutexGuard, mpsc},
+    thread::spawn,
 };
 
-use tracing::error;
-
-use crate::{
-    host::display_gate::DisplayGate,
-    world::{
-        budget::cell_budget,
-        generation::GenerationParams,
-        load::progress::{Path, Progress},
-    },
-};
+use crate::host::display_gate::DisplayGate;
+use crate::world::{budget::cell_budget, generation::GenerationParams, load::progress::Progress};
 
 use super::supply::{self, SuppliedWorld, WorldSource};
 
-const STATUS_EMPTY: u8 = 0;
-const STATUS_LOADING: u8 = 1;
-const STATUS_READY: u8 = 2;
-const STATUS_FAILED: u8 = 3;
-
-/// Whether the host has a world to show and whether it is still working on one.
-///
-/// The codes are the host-facing contract: empty and idle, a job in flight, a
-/// world resident, or the failure of the last job.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Status {
-    Empty = STATUS_EMPTY,
-    Loading = STATUS_LOADING,
-    Ready = STATUS_READY,
-    Failed = STATUS_FAILED,
+    Empty,
+    Loading,
+    Ready,
+    Failed,
 }
 
 impl Status {
-    const fn from_code(code: u8) -> Self {
-        match code {
-            STATUS_LOADING => Self::Loading,
-            STATUS_READY => Self::Ready,
-            STATUS_FAILED => Self::Failed,
-            _ => Self::Empty,
-        }
-    }
-
-    /// The code the host reads. Empty and idle, a job in flight, a world
-    /// resident, or the last job's failure.
-    #[must_use]
-    pub const fn code(self) -> u8 {
-        match self {
-            Self::Empty => STATUS_EMPTY,
-            Self::Loading => STATUS_LOADING,
-            Self::Ready => STATUS_READY,
-            Self::Failed => STATUS_FAILED,
-        }
-    }
-
-    /// The status spelled out, for a host that reads it by name.
-    #[must_use]
     pub const fn name(self) -> &'static str {
-        match self {
-            Self::Empty => "empty",
-            Self::Loading => "loading",
-            Self::Ready => "ready",
-            Self::Failed => "failed",
-        }
+        ["empty", "loading", "ready", "failed"][self as usize]
     }
 }
 
-/// The result of a completed background job.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Finished {
     Loaded,
@@ -82,452 +30,246 @@ pub enum Finished {
     Failed,
 }
 
-/// The renderer generation a frame must reach to include a submitted batch.
-#[derive(Clone, Copy, Debug)]
-pub struct Residency {
-    generation: u64,
-}
-
-impl Residency {
-    #[must_use]
-    pub const fn new(generation: u64) -> Self {
-        Self { generation }
-    }
-
-    /// A frame at or past this generation was built after the renderer took the
-    /// batch, so the world it drew is the world the host asked for.
-    #[must_use]
-    pub const fn reached(&self, frame_generation: u64) -> bool {
-        frame_generation >= self.generation
-    }
-}
-
-enum JobState {
-    Idle,
-    Loading { loaded: Option<Box<SuppliedWorld>> },
-    Clearing,
-    Submitted,
-}
-
-/// The requested view state after applying the batch: either a world resident,
-/// from a load or a Generation, or no world.
-#[derive(Clone, Copy)]
-enum Outcome {
-    World,
-    Clear,
-}
-
-enum RunResult {
-    Loaded(Box<SuppliedWorld>),
-    Cleared,
-}
+type JobResult = Result<Option<Box<SuppliedWorld>>, anyhow::Error>;
 
 struct Job {
-    state: JobState,
-    outcome: Outcome,
+    state: State,
     display: DisplayGate,
-    residency: Option<Residency>,
+    residency: Option<u64>,
+    progress: Arc<Progress>,
+    result: Option<mpsc::Receiver<JobResult>>,
 }
 
-/// Whether a request was taken on.
+enum State {
+    Empty,
+    Ready,
+    Failed(String),
+    Running(bool),
+    HoldingWorld(Box<SuppliedWorld>),
+    Submitted(bool),
+}
+
 #[derive(Debug)]
 pub enum Refusal {
     Busy,
 }
 
-impl fmt::Display for Refusal {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Busy => f.write_str("a job is already in flight"),
-        }
-    }
-}
-
-/// The load and clear jobs, one at a time, with the world they leave behind.
 pub struct WorldUpdateJob {
-    status: AtomicU8,
-    error: Mutex<Option<String>>,
-    progress: Arc<Progress>,
-    running: Option<JoinHandle<()>>,
-    finished: Option<mpsc::Receiver<Result<RunResult, String>>>,
     job: Mutex<Job>,
 }
 
 impl WorldUpdateJob {
-    #[must_use]
+    #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
         Self {
-            status: AtomicU8::new(STATUS_EMPTY),
-            error: Mutex::new(None),
-            progress: Arc::new(Progress::load_path()),
-            running: None,
-            finished: None,
             job: Mutex::new(Job {
-                state: JobState::Idle,
-                outcome: Outcome::World,
+                state: State::Empty,
                 display: DisplayGate::new(),
                 residency: None,
+                progress: Arc::new(Progress::load_path()),
+                result: None,
             }),
         }
     }
 
-    #[must_use]
     pub fn status(&self) -> Status {
-        Status::from_code(self.status.load(Ordering::Acquire))
+        match lock(&self.job).state {
+            State::Empty => Status::Empty,
+            State::Ready => Status::Ready,
+            State::Failed(_) => Status::Failed,
+            State::Running(_) | State::HoldingWorld(_) | State::Submitted(_) => Status::Loading,
+        }
     }
 
-    /// Job progress from 0 to 1. Returns 1 when no job is in flight, so a host
-    /// polling until the status settles retains full progress.
-    #[must_use]
     pub fn progress(&self) -> f64 {
         if self.status() == Status::Loading {
-            self.progress.load()
+            lock(&self.job).progress.load()
         } else {
             1.0
         }
     }
 
-    #[must_use]
     pub fn error(&self) -> Option<String> {
-        lock(&self.error).clone()
+        match &lock(&self.job).state {
+            State::Failed(reason) => Some(reason.clone()),
+            State::Empty
+            | State::Ready
+            | State::Running(_)
+            | State::HoldingWorld(_)
+            | State::Submitted(_) => None,
+        }
     }
 
-    /// Completes a clear when no world remains. No batch is submitted, and the
-    /// job becomes empty and stops holding on this call.
     pub fn no_world(&mut self) {
-        lock(&self.job).state = JobState::Idle;
-        self.status.store(STATUS_EMPTY, Ordering::Release);
+        lock(&self.job).state = State::Empty;
     }
 
-    /// # Errors
-    ///
-    /// Returns `Refusal::Busy` while another job is in flight.
-    ///
-    /// `version` is the renderer's content version before this job's batch, so
-    /// the frame that carries the batch is the first one past it.
-    pub fn load(&mut self, source: Box<dyn WorldSource>, version: u64) -> Result<(), Refusal> {
+    pub fn load(&mut self, source: WorldSource, version: u64) -> Result<(), Refusal> {
         let budget = cell_budget();
 
-        self.start(
-            version,
-            Outcome::World,
-            Path::Load,
-            "the loader panicked",
-            move |progress| run_pipeline(progress, &*source, budget),
-        )
+        self.start(version, false, Progress::load_path(), move |progress| {
+            supply::load(&source, budget, progress).map(|supplied| Some(Box::new(supplied)))
+        })
     }
 
-    /// # Errors
-    ///
-    /// Returns `Refusal::Busy` while another job is in flight.
-    ///
-    /// `version` is the renderer's content version before this job's batch.
     pub fn clear(&mut self, version: u64) -> Result<(), Refusal> {
-        self.begin(version, Outcome::Clear, Path::Load)?;
-
-        let (sender, receiver) = mpsc::channel();
-
-        let thread = spawn(move || {
-            let _ = sender.send(Ok(RunResult::Cleared));
-        });
-
-        self.running = Some(thread);
-        self.finished = Some(receiver);
-
-        Ok(())
+        self.start(version, true, Progress::load_path(), |_| Ok(None))
     }
 
-    /// # Errors
-    ///
-    /// Returns `Refusal::Busy` while another job is in flight.
-    ///
-    /// `version` is the renderer's content version before this job's batch, so
-    /// the frame that carries the batch is the first one past it.
     pub fn generate(&mut self, params: GenerationParams, version: u64) -> Result<(), Refusal> {
-        self.start(
-            version,
-            Outcome::World,
-            Path::Generate,
-            "the generator panicked",
-            move |progress| run_generation(progress, params),
-        )
+        self.start(version, false, Progress::generate_path(), move |progress| {
+            supply::generate(params, progress).map(|supplied| Some(Box::new(supplied)))
+        })
     }
 
-    /// # Errors
-    ///
-    /// Returns `Refusal::Busy` while another job is in flight.
-    ///
-    /// `version` is the renderer's content version before this job's batch, so
-    /// the frame that carries the batch is the first one past it.
     pub fn sand_ball(&mut self, version: u64) -> Result<(), Refusal> {
-        self.start(
-            version,
-            Outcome::World,
-            Path::Generate,
-            "the sand ball build panicked",
-            run_sand_ball,
-        )
+        self.start(version, false, Progress::generate_path(), |progress| {
+            supply::sand_ball(progress).map(|supplied| Some(Box::new(supplied)))
+        })
     }
 
-    fn begin(&mut self, version: u64, outcome: Outcome, path: Path) -> Result<(), Refusal> {
-        if self.holding() {
-            return Err(Refusal::Busy);
-        }
-
-        if self.running.is_some() {
-            return Err(Refusal::Busy);
-        }
-
-        self.join();
-
-        let mut job = lock(&self.job);
-
-        job.outcome = outcome;
-        job.display.arm(version);
-        job.residency = None;
-        drop(job);
-
-        self.progress = Arc::new(match path {
-            Path::Load => Progress::load_path(),
-            Path::Generate => Progress::generate_path(),
-        });
-        *lock(&self.error) = None;
-        self.status.store(STATUS_LOADING, Ordering::Release);
-
-        Ok(())
+    fn busy(&self) -> bool {
+        self.status() == Status::Loading
     }
 
-    /// Begins the job and runs `work` on its own thread, turning a panic into
-    /// the failure the panic reason names.
     fn start<F>(
         &mut self,
         version: u64,
-        outcome: Outcome,
-        path: Path,
-        panic: &'static str,
+        outcome: bool,
+        progress: Progress,
         work: F,
     ) -> Result<(), Refusal>
     where
-        F: FnOnce(&Progress) -> Result<RunResult, String> + Send + 'static,
+        F: FnOnce(&Progress) -> JobResult + Send + 'static,
     {
-        self.begin(version, outcome, path)?;
+        if self.busy() {
+            return Err(Refusal::Busy);
+        }
 
+        let progress = Arc::new(progress);
         let (sender, receiver) = mpsc::channel();
-        let progress = Arc::clone(&self.progress);
+        let worker_progress = Arc::clone(&progress);
 
-        let thread = spawn(move || {
-            let result = catch_unwind(AssertUnwindSafe(|| work(&progress)))
-                .unwrap_or_else(|_| Err(String::from(panic)));
+        {
+            let mut job = lock(&self.job);
 
-            let _ = sender.send(result);
-        });
+            job.state = State::Running(outcome);
+            job.display.arm(version);
+            job.residency = None;
+            job.progress = progress;
+            job.result = Some(receiver);
+        }
 
-        self.running = Some(thread);
-        self.finished = Some(receiver);
+        drop(spawn(move || {
+            drop(sender.send(work(&worker_progress)));
+        }));
 
         Ok(())
     }
 
-    /// Takes the background result once it is there. A load's work is held until
-    /// the frame it is resident in asks for it.
     pub fn poll(&mut self) -> Option<Finished> {
-        if self.status() != Status::Loading {
+        let mut job = lock(&self.job);
+
+        if !matches!(job.state, State::Running(_)) {
             return None;
         }
 
         let result = {
-            let results = self.finished.as_ref()?;
-
-            let result = match results.try_recv() {
+            match job.result.as_ref()?.try_recv() {
                 Ok(result) => result,
                 Err(mpsc::TryRecvError::Empty) => return None,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    Err(String::from("the loading thread died without a result"))
-                }
-            };
-
-            self.finished = None;
-            self.join();
-
-            result
+                Err(mpsc::TryRecvError::Disconnected) => Err(anyhow::Error::msg(
+                    "the loading thread died without a result",
+                )),
+            }
         };
+        job.result = None;
 
         match result {
-            Ok(RunResult::Loaded(loaded)) => {
-                lock(&self.job).state = JobState::Loading {
-                    loaded: Some(loaded),
-                };
-
+            Ok(Some(loaded)) => {
+                job.state = State::HoldingWorld(loaded);
                 Some(Finished::Loaded)
             }
-            Ok(RunResult::Cleared) => {
-                lock(&self.job).state = JobState::Clearing;
-
+            Ok(None) => {
+                job.state = State::Submitted(true);
                 Some(Finished::Cleared)
             }
-            Err(reason) => {
-                lock(&self.job).state = JobState::Idle;
-                self.progress.finish();
-                *lock(&self.error) = Some(reason);
-                self.status.store(STATUS_FAILED, Ordering::Release);
-
+            Err(error) => {
+                job.state = State::Failed(format!("{error:#}"));
                 Some(Finished::Failed)
             }
         }
     }
 
-    #[must_use]
     pub fn resident(&self, generation: u64) -> bool {
         lock(&self.job)
             .residency
-            .as_ref()
-            .is_some_and(|residency| residency.reached(generation))
+            .is_some_and(|needed| generation >= needed)
     }
 
-    /// Whether a frame of `version` is the one the armed gate opens on. Reports
-    /// a frame once, so a load completes once.
-    #[must_use]
     pub fn admitted(&self, version: u64) -> bool {
         lock(&self.job).display.admitted(version)
     }
 
-    /// Whether background work has finished but the job still awaits a frame
-    /// that includes its batch. The job remains in flight until that frame is
-    /// admitted, when its status settles.
-    #[must_use]
+    pub fn admits(&self, version: u64) -> bool {
+        lock(&self.job).display.admits(version)
+    }
+
     pub fn holding(&self) -> bool {
         matches!(
             lock(&self.job).state,
-            JobState::Loading { loaded: Some(_) } | JobState::Clearing | JobState::Submitted
+            State::HoldingWorld(_) | State::Submitted(_)
         )
     }
 
-    /// Completes the job when the frame containing its batch is admitted and
-    /// the view shows the requested result. A load leaves a resident world and
-    /// a clear leaves none. Both set progress to 1 so the host's bar completes
-    /// with the view.
     pub fn arrive(&self) {
-        let status = {
-            let mut job = lock(&self.job);
-
-            job.state = JobState::Idle;
-
-            match job.outcome {
-                Outcome::World => STATUS_READY,
-                Outcome::Clear => STATUS_EMPTY,
-            }
+        let mut job = lock(&self.job);
+        let ready = match &job.state {
+            State::HoldingWorld(_) | State::Running(false) | State::Submitted(false) => true,
+            State::Running(true) | State::Submitted(true) => false,
+            State::Empty | State::Ready | State::Failed(_) => return,
         };
 
-        self.progress.finish();
-        self.status.store(status, Ordering::Release);
+        job.state = if ready { State::Ready } else { State::Empty };
     }
 
-    /// Marks the batch as submitted to the renderer. The job no longer holds
-    /// the work but remains in flight and refuses new requests until a frame
-    /// containing the batch is admitted.
     pub fn taken(&self) {
-        lock(&self.job).state = JobState::Submitted;
-    }
-
-    /// The pending load's work, handed over once.
-    pub fn take_loaded(&self) -> Option<SuppliedWorld> {
-        let loaded = {
-            let mut job = lock(&self.job);
-
-            let JobState::Loading { loaded } = &mut job.state else {
-                return None;
-            };
-
-            let loaded = *loaded.take()?;
-
-            job.state = JobState::Idle;
-
-            loaded
+        let mut job = lock(&self.job);
+        let outcome = match &job.state {
+            State::Running(outcome) | State::Submitted(outcome) => *outcome,
+            State::HoldingWorld(_) => false,
+            State::Empty | State::Ready | State::Failed(_) => return,
         };
 
-        Some(loaded)
+        job.state = State::Submitted(outcome);
     }
 
-    /// Records the renderer generation required to complete the job.
-    pub fn record(&self, residency: Residency) {
-        lock(&self.job).residency = Some(residency);
-    }
+    pub fn take_loaded(&self) -> Option<SuppliedWorld> {
+        let mut job = lock(&self.job);
 
-    /// Gives up on the job in flight, for a failure the background thread could
-    /// not see.
-    pub fn fail(&mut self, reason: String) {
-        self.finished = None;
-        self.join();
-
-        lock(&self.job).state = JobState::Idle;
-        self.progress.finish();
-        *lock(&self.error) = Some(reason);
-        self.status.store(STATUS_FAILED, Ordering::Release);
-    }
-
-    fn join(&mut self) {
-        if let Some(thread) = self.running.take()
-            && thread.join().is_err()
-        {
-            *lock(&self.error) = Some(String::from("the loading thread panicked"));
-            self.status.store(STATUS_FAILED, Ordering::Release);
+        match std::mem::replace(&mut job.state, State::Submitted(false)) {
+            State::HoldingWorld(loaded) => Some(*loaded),
+            state @ (State::Empty
+            | State::Ready
+            | State::Failed(_)
+            | State::Running(_)
+            | State::Submitted(_)) => {
+                job.state = state;
+                None
+            }
         }
     }
 
-    #[cfg(test)]
-    fn settle(&mut self) {
-        self.join();
+    pub fn record(&self, generation: u64) {
+        lock(&self.job).residency = Some(generation);
     }
 
-    /// Stands in for the view handing the planned batch to the renderer.
-    #[cfg(test)]
-    fn submitted(&self) {
-        self.taken();
+    pub fn fail(&mut self, reason: String) {
+        let mut job = lock(&self.job);
+
+        job.result = None;
+        job.state = State::Failed(reason);
     }
-}
-
-impl Default for WorldUpdateJob {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Drop for WorldUpdateJob {
-    fn drop(&mut self) {
-        self.join();
-    }
-}
-
-/// The load, run on the job's thread. The error is formatted once, so the job keeps storing a string.
-fn run_pipeline(
-    progress: &Progress,
-    source: &dyn WorldSource,
-    budget: usize,
-) -> Result<RunResult, String> {
-    let supplied = supply::load(source, budget, progress).map_err(|error| format!("{error:#}"))?;
-
-    if supplied.clipped > 0 {
-        error!(
-            "atlas_rt: clipped {} voxels outside the lattice",
-            supplied.clipped
-        );
-    }
-
-    Ok(RunResult::Loaded(Box::new(supplied)))
-}
-
-/// The Generation, run on the job's thread.
-fn run_generation(progress: &Progress, params: GenerationParams) -> Result<RunResult, String> {
-    let supplied = supply::generate(params, progress).map_err(|error| format!("{error:#}"))?;
-
-    Ok(RunResult::Loaded(Box::new(supplied)))
-}
-
-/// The sand ball build, run on the job's thread.
-fn run_sand_ball(progress: &Progress) -> Result<RunResult, String> {
-    let supplied = supply::sand_ball(progress).map_err(|error| format!("{error:#}"))?;
-
-    Ok(RunResult::Loaded(Box::new(supplied)))
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -593,25 +335,10 @@ mod tests {
         bytes
     }
 
-    /// A world's bytes, standing in for a file on disk.
-    struct Bytes(Vec<u8>);
-
-    impl WorldSource for Bytes {
-        fn name(&self) -> String {
-            String::from("in-memory world")
-        }
-
-        fn read(&self) -> Result<Vec<u8>, String> {
-            Ok(self.0.clone())
-        }
+    fn source(bytes: Vec<u8>) -> WorldSource {
+        WorldSource::bytes("in-memory world", bytes)
     }
 
-    fn source(bytes: Vec<u8>) -> Bytes {
-        Bytes(bytes)
-    }
-
-    /// Runs the frame loop until the background thread has handed something
-    /// over. The host's own loop is the only other thing that calls `poll`.
     fn poll_until(job: &mut WorldUpdateJob) -> Finished {
         let deadline = Instant::now() + Duration::from_secs(5);
 
@@ -629,13 +356,10 @@ mod tests {
         }
     }
 
-    /// One voxel at the origin, in the engine's `.vox` dialect.
     fn one_voxel_world() -> Vec<u8> {
         paletted_world(&[0u8; 1024])
     }
 
-    /// The same world with the given `RGBA` chunk body: 256 RGB entries, four
-    /// bytes each.
     fn paletted_world(palette: &[u8]) -> Vec<u8> {
         fn chunk(id: [u8; 4], content: &[u8], children: &[u8]) -> Vec<u8> {
             let mut bytes = Vec::new();
@@ -680,7 +404,7 @@ mod tests {
     fn an_accepted_load_reports_loading_before_it_finishes() {
         let mut job = WorldUpdateJob::new();
 
-        assert!(job.load(Box::new(source(one_voxel_world())), 0).is_ok());
+        assert!(job.load(source(one_voxel_world()), 0).is_ok());
         assert_eq!(job.status(), Status::Loading);
     }
 
@@ -688,10 +412,10 @@ mod tests {
     fn a_second_request_while_one_is_in_flight_is_refused() {
         let mut job = WorldUpdateJob::new();
 
-        job.load(Box::new(source(one_voxel_world())), 0).unwrap();
+        job.load(source(one_voxel_world()), 0).unwrap();
 
         assert!(matches!(
-            job.load(Box::new(source(one_voxel_world())), 0),
+            job.load(source(one_voxel_world()), 0),
             Err(Refusal::Busy)
         ));
         assert!(matches!(job.clear(0), Err(Refusal::Busy)));
@@ -709,7 +433,7 @@ mod tests {
         job.clear(0).unwrap();
 
         assert!(matches!(
-            job.load(Box::new(source(one_voxel_world())), 0),
+            job.load(source(one_voxel_world()), 0),
             Err(Refusal::Busy)
         ));
     }
@@ -718,12 +442,11 @@ mod tests {
     fn a_finished_load_hands_its_work_over_once() {
         let mut job = WorldUpdateJob::new();
 
-        job.load(Box::new(source(one_voxel_world())), 4).unwrap();
-        job.settle();
+        job.load(source(one_voxel_world()), 4).unwrap();
 
         assert_eq!(
-            job.poll(),
-            Some(Finished::Loaded),
+            poll_until(&mut job),
+            Finished::Loaded,
             "the background work is done"
         );
         assert_eq!(
@@ -752,10 +475,8 @@ mod tests {
     fn a_finished_load_hands_over_the_world_that_emitted_its_snapshots() {
         let mut job = WorldUpdateJob::new();
 
-        job.load(Box::new(source(one_voxel_world())), 0).unwrap();
-        job.settle();
-
-        assert_eq!(job.poll(), Some(Finished::Loaded));
+        job.load(source(one_voxel_world()), 0).unwrap();
+        assert_eq!(poll_until(&mut job), Finished::Loaded);
 
         let Some(loaded) = job.take_loaded() else {
             panic!("the finished load must yield its world");
@@ -782,11 +503,8 @@ mod tests {
             slot.copy_from_slice(&[(entry & 0xFF) as u8, 1, 2, 3]);
         }
 
-        job.load(Box::new(source(paletted_world(&rgba))), 0)
-            .unwrap();
-        job.settle();
-
-        assert_eq!(job.poll(), Some(Finished::Loaded));
+        job.load(source(paletted_world(&rgba)), 0).unwrap();
+        assert_eq!(poll_until(&mut job), Finished::Loaded);
 
         let Some(loaded) = job.take_loaded() else {
             panic!("the finished load must yield its snapshots");
@@ -811,11 +529,9 @@ mod tests {
     fn a_finished_load_hands_over_the_effective_palette() {
         let mut job = WorldUpdateJob::new();
 
-        job.load(Box::new(source(matl_paletted_world())), 0)
+        job.load(source(matl_paletted_world()), 0)
             .unwrap_or_else(|error| panic!("{error:?}"));
-        job.settle();
-
-        assert_eq!(job.poll(), Some(Finished::Loaded));
+        assert_eq!(poll_until(&mut job), Finished::Loaded);
 
         let loaded = job
             .take_loaded()
@@ -834,9 +550,8 @@ mod tests {
         let bytes = std::fs::read("assets/test/matl-alpha-duplicate.vox")
             .unwrap_or_else(|error| panic!("could not read duplicate fixture: {error}"));
 
-        job.load(Box::new(source(bytes)), 0)
+        job.load(source(bytes), 0)
             .unwrap_or_else(|error| panic!("{error:?}"));
-        job.settle();
 
         assert_eq!(poll_until(&mut job), Finished::Failed);
         assert!(
@@ -879,15 +594,14 @@ mod tests {
     fn a_malformed_world_fails_without_killing_the_thread() {
         let mut job = WorldUpdateJob::new();
 
-        job.load(Box::new(source(vec![0xde, 0xad, 0xbe, 0xef])), 0)
-            .unwrap();
+        job.load(source(vec![0xde, 0xad, 0xbe, 0xef]), 0).unwrap();
 
         assert_eq!(poll_until(&mut job), Finished::Failed);
         assert_eq!(job.status(), Status::Failed);
         assert!(job.error().is_some(), "the failure carries a reason");
         assert!(job.take_loaded().is_none(), "no world came out of it");
 
-        job.load(Box::new(source(one_voxel_world())), 0).unwrap();
+        job.load(source(one_voxel_world()), 0).unwrap();
 
         assert_eq!(
             poll_until(&mut job),
@@ -902,7 +616,7 @@ mod tests {
 
         let budget = crate::world::budget::set_cell_budget(0);
 
-        job.load(Box::new(source(one_voxel_world())), 0).unwrap();
+        job.load(source(one_voxel_world()), 0).unwrap();
 
         assert_eq!(poll_until(&mut job), Finished::Failed);
         assert_eq!(job.status(), Status::Failed);
@@ -915,7 +629,7 @@ mod tests {
 
         drop(budget);
 
-        job.load(Box::new(source(one_voxel_world())), 0).unwrap();
+        job.load(source(one_voxel_world()), 0).unwrap();
 
         assert_eq!(
             poll_until(&mut job),
@@ -947,7 +661,7 @@ mod tests {
     fn only_the_generation_the_batch_landed_in_is_resident() {
         let job = WorldUpdateJob::new();
 
-        job.record(Residency::new(9));
+        job.record(9);
 
         assert!(!job.resident(8), "the frame predates the batch");
         assert!(job.resident(9));
@@ -957,9 +671,8 @@ mod tests {
     #[test]
     fn only_the_first_admissible_frame_reports_a_completion() {
         let mut job = WorldUpdateJob::new();
-        job.load(Box::new(source(one_voxel_world())), 7).unwrap();
-        job.settle();
-        job.poll();
+        job.load(source(one_voxel_world()), 7).unwrap();
+        poll_until(&mut job);
 
         assert!(!job.admitted(7), "the outgoing content stays out");
         assert!(job.admitted(8));
@@ -967,15 +680,26 @@ mod tests {
     }
 
     #[test]
+    fn admits_is_a_pure_query() {
+        let mut job = WorldUpdateJob::new();
+        job.load(source(one_voxel_world()), 7).unwrap();
+
+        assert!(!job.admits(7));
+        assert!(job.admits(8));
+        assert!(job.admits(8));
+        assert!(job.admitted(8));
+        assert!(!job.admitted(8));
+        assert!(job.admits(8));
+    }
+
+    #[test]
     fn a_load_whose_batch_was_submitted_is_still_in_flight() {
         let mut job = WorldUpdateJob::new();
-        job.load(Box::new(source(one_voxel_world())), 0).unwrap();
-        job.settle();
-
-        assert_eq!(job.poll(), Some(Finished::Loaded));
+        job.load(source(one_voxel_world()), 0).unwrap();
+        assert_eq!(poll_until(&mut job), Finished::Loaded);
 
         job.take_loaded();
-        job.submitted();
+        job.taken();
 
         assert_eq!(
             job.status(),
@@ -983,10 +707,7 @@ mod tests {
             "the carrying frame has not been admitted"
         );
         assert!(
-            matches!(
-                job.load(Box::new(source(one_voxel_world())), 0),
-                Err(Refusal::Busy)
-            ),
+            matches!(job.load(source(one_voxel_world()), 0), Err(Refusal::Busy)),
             "a job between submitting its batch and having it carried is in flight"
         );
         assert_eq!(job.status(), Status::Loading, "the refusal changed nothing");
@@ -995,16 +716,14 @@ mod tests {
     #[test]
     fn a_job_reports_how_far_its_load_has_got() {
         let mut job = WorldUpdateJob::new();
-        job.load(Box::new(source(one_voxel_world())), 0).unwrap();
+        job.load(source(one_voxel_world()), 0).unwrap();
 
         assert!(
             job.progress().abs() < f64::EPSILON,
             "a fresh job has got nowhere"
         );
 
-        job.settle();
-
-        assert_eq!(job.poll(), Some(Finished::Loaded));
+        assert_eq!(poll_until(&mut job), Finished::Loaded);
 
         assert!(
             job.progress() < 1.0,
@@ -1026,13 +745,11 @@ mod tests {
     #[test]
     fn a_settled_load_whose_work_is_untaken_is_still_in_flight() {
         let mut job = WorldUpdateJob::new();
-        job.load(Box::new(source(one_voxel_world())), 0).unwrap();
-        job.settle();
-
-        assert_eq!(job.poll(), Some(Finished::Loaded));
+        job.load(source(one_voxel_world()), 0).unwrap();
+        assert_eq!(poll_until(&mut job), Finished::Loaded);
 
         assert!(matches!(
-            job.load(Box::new(source(one_voxel_world())), 0),
+            job.load(source(one_voxel_world()), 0),
             Err(Refusal::Busy)
         ));
         assert_eq!(job.status(), Status::Loading);
@@ -1055,7 +772,7 @@ mod tests {
     #[test]
     fn a_failed_load_still_reaches_full_progress() {
         let mut job = WorldUpdateJob::new();
-        job.load(Box::new(source(vec![0xde, 0xad])), 0).unwrap();
+        job.load(source(vec![0xde, 0xad]), 0).unwrap();
 
         assert_eq!(poll_until(&mut job), Finished::Failed);
         assert_eq!(job.status(), Status::Failed);
@@ -1065,8 +782,6 @@ mod tests {
         );
     }
 
-    /// A Generation small enough to finish within the poll deadline, well below
-    /// the full Lattice.
     const fn small() -> GenerationParams {
         GenerationParams::new(0x5EED, IVec3::splat(64))
     }
@@ -1176,7 +891,7 @@ mod tests {
 
         assert!(matches!(job.generate(small(), 0), Err(Refusal::Busy)));
         assert!(matches!(
-            job.load(Box::new(source(one_voxel_world())), 0),
+            job.load(source(one_voxel_world()), 0),
             Err(Refusal::Busy)
         ));
         assert!(matches!(job.clear(0), Err(Refusal::Busy)));
@@ -1196,7 +911,7 @@ mod tests {
 
         job.arrive();
 
-        job.load(Box::new(source(one_voxel_world())), 0).unwrap();
+        job.load(source(one_voxel_world()), 0).unwrap();
         assert_eq!(poll_until(&mut job), Finished::Loaded);
 
         let loaded = job
@@ -1228,9 +943,6 @@ mod tests {
     fn a_generation_past_the_cell_budget_still_succeeds() {
         let mut job = WorldUpdateJob::new();
 
-        // The budget is per-thread and visible only to a job that reads it on
-        // the caller thread; the generation path reads none. The strong guard is
-        // `world::generation::tests::a_generation_reads_no_cell_budget`.
         let budget = crate::world::budget::set_cell_budget(0);
 
         job.generate(small(), 0).unwrap();

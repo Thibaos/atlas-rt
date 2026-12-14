@@ -7,16 +7,6 @@ const REJECT: &str = "atlas_rt: rejected input: ";
 const ATLAS_MODE_UNIFORM: &str = "mode";
 const ATLAS_FRAME_UNIFORM: &str = "atlas_frame";
 
-/// Godot's camera pose as the view matrix the renderer's Vulkan projection
-/// expects.
-///
-/// A `Basis` stores matrix rows. Each camera axis takes one component from
-/// each row, with row 0 supplying x, row 1 y and row 2 z. Godot's camera looks
-/// along local -Z, so forward is the negated third axis.
-///
-/// Godot's basis is right-handed and the renderer's world is left-handed.
-/// Mirroring the basis on world x prevents a left-right flip relative to the
-/// standalone app, the reference view.
 #[must_use]
 pub fn camera_view(origin: Vector3, basis: Basis) -> glam::Mat4 {
     let [row_0, row_1, row_2] = basis.rows;

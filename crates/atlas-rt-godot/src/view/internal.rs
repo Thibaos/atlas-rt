@@ -1,27 +1,45 @@
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use atlas_rt::world::diff::batch::{self};
 use atlas_rt::world::diff::edit::{MicroChunkEdit, VoxelEdit, edit_world};
 use atlas_rt::world::generation::GenerationParams;
-use atlas_rt::world::load::job::{Finished, Refusal, Residency, WorldUpdateJob};
-use atlas_rt::world::load::supply::{FileWorldSource, WorldSource};
+use atlas_rt::world::load::job::{Finished, Refusal, WorldUpdateJob};
+use atlas_rt::world::load::supply::WorldSource;
 use atlas_rt::world::micro::{MICRO_BYTES, MicroChunk};
-use godot::classes::{Engine, Material, ProjectSettings, ShaderMaterial, Texture2Drd};
+use godot::classes::{Engine, ProjectSettings, ShaderMaterial, Texture2Drd};
 use godot::prelude::*;
 
 use atlas_rt::render::{
     context::RenderContext,
     embedded::EmbeddedPipeline,
     output::delivery::{DeviceMemory, SLOT_COUNT},
-    pipeline::task::RenderMode,
+    pipeline::task::{DEFAULT_AO_SAMPLES, RenderMode},
 };
-use atlas_rt::world::grid::{LATTICE_HALF_EXTENT, MICRO_CHUNK_LENGTH};
 
-use crate::view::api::AtlasRtView;
+use crate::view::api::{AtlasRtView, Session};
 use crate::view::{ATLAS_FRAME_UNIFORM, REJECT, camera_view};
-use crate::worker::lock;
+
+const RENDER_MODES: [RenderMode; 3] = [RenderMode::Voxel, RenderMode::Hull, RenderMode::Normal];
 
 impl AtlasRtView {
+    pub(super) fn create_session(&self) -> Result<Session, String> {
+        let gpu =
+            RenderContext::new_headless().map_err(|err| format!("initialization failed: {err}"))?;
+        let extent = match self.viewport_extent() {
+            [0, 0] => [1280, 720],
+            extent => extent,
+        };
+        let pipeline = EmbeddedPipeline::new(&gpu, extent, DEFAULT_AO_SAMPLES)
+            .map_err(|err| format!("pipeline init failed: {err}"))?;
+
+        Ok(Session {
+            gpu,
+            pipeline,
+            job: WorldUpdateJob::new(),
+            published: None,
+        })
+    }
+
     pub(super) fn sync_camera(&mut self) {
         let Some(camera) = &self.camera else {
             return;
@@ -42,12 +60,12 @@ impl AtlasRtView {
         self.to_gd().set_size(self.to_gd().get_viewport_rect().size);
     }
 
-    pub(super) const fn render_mode(&self) -> RenderMode {
-        match self.render_mode_index {
-            1 => RenderMode::Hull,
-            2 => RenderMode::Normal,
-            _ => RenderMode::Voxel,
-        }
+    pub(super) fn render_mode_from_code(code: i32) -> Option<RenderMode> {
+        RENDER_MODES.get(usize::try_from(code).ok()?).copied()
+    }
+
+    pub(super) const fn render_mode_code(mode: RenderMode) -> i32 {
+        mode as i32
     }
 
     pub(super) fn view_matrix(&self) -> glam::Mat4 {
@@ -62,68 +80,61 @@ impl AtlasRtView {
         })
     }
 
-    /// Blanks the viewport on this turn. Detaches the material, which samples
-    /// the delivery image, so the placeholder can replace the world.
     pub(super) fn suppress_display(&mut self) {
-        if self.material_detached {
-            return;
-        }
-
-        self.composite_material = self.base().get_material();
-        self.material_detached = true;
-
-        if self.composite_material.is_some() {
-            self.to_gd().set_material(None::<&Gd<Material>>);
-        }
-
         self.wrapped_texture = None;
-        self.to_gd().queue_redraw();
+        self.to_gd().set_visible(false);
     }
 
-    /// Reads a world file off the Godot path scheme. The background thread
-    /// cannot reach Godot, so `res://` and `user://` are resolved to a real
-    /// filesystem path here, on the main thread, before the job starts.
-    pub(super) fn source(path: &GString) -> Box<dyn WorldSource> {
-        Box::new(FileWorldSource::new(
+    pub(super) fn source(path: &GString) -> WorldSource {
+        WorldSource::file(
             ProjectSettings::singleton()
                 .globalize_path(path)
                 .to_string(),
             path.to_string(),
-        ))
+        )
     }
 
-    /// The version assigned to new frames, recorded when the host requests a
-    /// world change. Callers must not hold the pipeline lock.
-    pub(super) fn batch_version(pipeline: &Option<Arc<Mutex<EmbeddedPipeline>>>) -> u64 {
-        pipeline
-            .as_ref()
-            .map_or(0, |pipeline| lock(pipeline).batch_version())
-    }
-
-    /// Reports a refused direct call or stale button press without changing state.
     pub(super) fn report_refusal(entry: &str, refusal: Refusal) {
-        godot_error!("atlas_rt: {entry} refused: {refusal}");
-    }
-
-    /// Takes a finished job's work on the main thread: plans the ordered batch,
-    /// uploads the palette, submits it, and holds the display back until the
-    /// renderer has taken it.
-    pub(super) fn poll_job(&mut self) {
-        let Some(job) = self.job.as_mut() else {
-            return;
+        let reason = match refusal {
+            Refusal::Busy => "a job is already in flight",
         };
 
-        match job.poll() {
+        godot_error!("atlas_rt: {entry} refused: {reason}");
+    }
+
+    pub(super) fn start_world(
+        &mut self,
+        entry: &str,
+        start: impl FnOnce(&mut WorldUpdateJob, u64) -> Result<(), Refusal>,
+    ) -> bool {
+        let Some(session) = self.session.as_mut() else {
+            return false;
+        };
+        let version = session.pipeline.batch_version();
+
+        if let Err(refusal) = start(&mut session.job, version) {
+            Self::report_refusal(entry, refusal);
+            return false;
+        }
+
+        self.suppress_display();
+        true
+    }
+
+    pub(super) fn poll_job(&mut self) {
+        match self.session.as_mut().and_then(|session| session.job.poll()) {
             Some(Finished::Loaded) => self.plan_load(),
             Some(Finished::Cleared) => self.plan_clear(),
             Some(Finished::Failed) | None => {}
         }
     }
 
-    /// Plans the finished load's batch, uploads the palette, submits it, and
-    /// stores the world the batch describes.
     fn plan_load(&mut self) {
-        let Some(loaded) = self.job.as_ref().and_then(WorldUpdateJob::take_loaded) else {
+        let Some(loaded) = self
+            .session
+            .as_ref()
+            .and_then(|session| session.job.take_loaded())
+        else {
             return;
         };
 
@@ -144,14 +155,13 @@ impl AtlasRtView {
         self.world = Some(loaded.world);
     }
 
-    /// A clear completes into empty-and-idle and drops the stored world.
     fn plan_clear(&mut self) {
         if self.world_chunks.is_empty() {
-            self.world = None;
-
-            if let Some(job) = self.job.as_mut() {
-                job.no_world();
+            if let Some(session) = self.session.as_mut() {
+                session.job.no_world();
             }
+
+            self.world = None;
 
             return;
         }
@@ -167,88 +177,68 @@ impl AtlasRtView {
         self.world = None;
     }
 
-    /// Gives up on the load in flight, for a failure the background thread
-    /// cannot see.
     fn fail_job(&mut self, reason: String) {
         godot_error!("atlas_rt: load failed: {reason}");
 
-        if let Some(job) = self.job.as_mut() {
-            job.fail(reason);
+        if let Some(session) = self.session.as_mut() {
+            session.job.fail(reason);
         }
     }
 
     fn upload_palette(&self, palette: [glam::Vec4; 256]) -> Result<(), String> {
-        let (Some(gpu), Some(pipeline)) = (&self.gpu, &self.pipeline) else {
+        let Some(session) = self.session.as_ref() else {
             return Ok(());
         };
 
-        let gpu = lock(gpu);
-
-        lock(pipeline)
-            .upload_palette(&gpu, palette.map(|color| color.to_array()))
+        session
+            .pipeline
+            .upload_palette(&session.gpu, palette.map(|color| color.to_array()))
             .map_err(|error| format!("{error:#}"))
     }
 
-    /// Submits a planned batch and records the renderer generation required for
-    /// a frame to include it. Callers must not hold the pipeline lock. This
-    /// method acquires it, and reacquiring it on the same thread deadlocks.
     fn submit_world_change(&mut self, planned: batch::Batch) -> bool {
-        let Some(pipeline) = &self.pipeline else {
+        let Some(session) = self.session.as_ref() else {
             return false;
         };
 
-        let (residency, version) = {
-            let pipeline = lock(pipeline);
-
-            if pipeline.input().submit_batch(planned.snapshots).is_err() {
-                return false;
-            }
-
-            let generation = pipeline.applied_generation();
-            (Residency::new(generation), pipeline.batch_version())
-        };
+        if session
+            .pipeline
+            .input()
+            .submit_batch(planned.snapshots)
+            .is_err()
+        {
+            return false;
+        }
 
         self.world_chunks = planned.tracked;
-        self.display.suppress(version);
 
-        if let Some(job) = &self.job {
-            job.record(residency);
-            job.taken();
-        }
+        session.job.record(session.pipeline.applied_generation());
+        session.job.taken();
 
         true
     }
 
-    /// Completes the job when an admitted frame includes its batch. Only then
-    /// does the status report the resulting world state and progress reach 1.
     pub(super) fn settle_job(&mut self, version: u64, generation: u64) {
-        let settled = self
-            .job
-            .as_ref()
-            .is_some_and(|job| job.resident(generation) && job.admitted(version));
+        let settled = self.session.as_ref().is_some_and(|session| {
+            session.job.resident(generation) && session.job.admitted(version)
+        });
 
-        if settled && let Some(job) = self.job.as_mut() {
-            job.arrive();
+        if settled && let Some(session) = self.session.as_mut() {
+            session.job.arrive();
         }
     }
 
     pub(super) fn probe_backend(
-        gpu: &Arc<Mutex<RenderContext>>,
-        pipeline: &Arc<Mutex<EmbeddedPipeline>>,
+        gpu: &RenderContext,
+        pipeline: &EmbeddedPipeline,
     ) -> Result<(), String> {
         let mut bridge = Self::bridge()?;
 
-        let memory = {
-            let pipeline_guard = lock(pipeline);
+        let memory = pipeline
+            .slot_memory(gpu, 0)
+            .map_err(|err| format!("slot memory failed: {err:#}"))?;
 
-            let gpu_guard = gpu.lock().map_err(|_| String::from("gpu mutex poisoned"))?;
-
-            pipeline_guard
-                .slot_memory(&gpu_guard, 0)
-                .map_err(|err| format!("slot memory failed: {err:#}"))
-        }?;
-
-        let extent = lock(pipeline).extent();
+        let extent = pipeline.extent();
 
         Self::create_bridge_image(&mut bridge, SLOT_COUNT, &memory, extent)?;
 
@@ -298,45 +288,14 @@ impl AtlasRtView {
             .ok_or_else(|| String::from("bridge texture rid invalid"))
     }
 
-    pub(super) fn hand_off_zero_copy(&mut self, slot: usize) {
-        let Some(gpu) = &self.gpu else {
-            return;
-        };
-
-        let Some(pipeline) = &self.pipeline else {
-            return;
-        };
-
-        let (memory, extent) = {
-            let gpu_guard = lock(gpu);
-            let pipeline_guard = lock(pipeline);
-
-            match pipeline_guard.slot_memory(&gpu_guard, slot) {
-                Ok(memory) => (memory, pipeline_guard.extent()),
-                Err(err) => {
-                    godot_error!("atlas_rt: slot memory failed: {}", err);
-                    return;
-                }
-            }
-        };
-
-        let Some(bridge) = Engine::singleton().get_singleton("VulkanHooksBridge") else {
-            godot_error!(
-                "atlas_rt: VulkanHooksBridge singleton missing (engine module not loaded?)"
-            );
-            return;
-        };
-
-        let mut bridge = bridge;
-
-        let rid = match Self::create_bridge_image(&mut bridge, slot, &memory, extent) {
-            Ok(rid) => rid,
-            Err(err) => {
-                godot_error!("atlas_rt: {err}");
-
-                return;
-            }
-        };
+    pub(super) fn hand_off_zero_copy(&mut self, slot: usize) -> Result<(), String> {
+        let session = self.session.as_ref().ok_or("no pipeline")?;
+        let memory = session
+            .pipeline
+            .slot_memory(&session.gpu, slot)
+            .map_err(|err| format!("slot memory failed: {err}"))?;
+        let mut bridge = Self::bridge()?;
+        let rid = Self::create_bridge_image(&mut bridge, slot, &memory, session.pipeline.extent())?;
 
         let wrapped = self.wrapped_texture.get_or_insert_with(Texture2Drd::new_gd);
 
@@ -344,23 +303,13 @@ impl AtlasRtView {
 
         let frame = wrapped.clone();
 
-        self.restore_control_material();
-        self.sync_composite_frame(&frame);
+        self.to_gd().set_visible(true);
+        self.set_composite_parameter(ATLAS_FRAME_UNIFORM, &frame.to_variant());
+
+        Ok(())
     }
 
-    fn restore_control_material(&mut self) {
-        if !self.material_detached {
-            return;
-        }
-
-        self.material_detached = false;
-
-        if let Some(material) = self.composite_material.clone() {
-            self.to_gd().set_material(Some(&material));
-        }
-    }
-
-    fn sync_composite_frame(&self, frame: &Gd<Texture2Drd>) {
+    pub(super) fn set_composite_parameter(&self, uniform: &str, value: &Variant) {
         let Some(material) = self.base().get_material() else {
             return;
         };
@@ -369,92 +318,70 @@ impl AtlasRtView {
             return;
         };
 
-        shader.set_shader_parameter(ATLAS_FRAME_UNIFORM, &frame.to_variant());
+        shader.set_shader_parameter(uniform, value);
     }
 
-    /// Diffs validated chunks against the stored world, applies the edit
-    /// primitive, and submits its batch. Does not suppress the display or touch
-    /// the job. Refuses without a world or without a pipeline before mutating.
     pub(super) fn submit_edits(&mut self, edits: Result<Vec<MicroChunkEdit>, String>) -> bool {
-        let chunks = match edits {
-            Ok(chunks) => chunks,
-            Err(reason) => {
-                godot_error!("{}{}", REJECT, reason);
-
-                return false;
-            }
-        };
-
-        if self.pipeline.is_none() {
+        if self.session.is_none() {
             return false;
         }
 
-        let Some(world) = &mut self.world else {
-            godot_error!("{}{}", REJECT, "no world is loaded");
+        match self.try_submit_edits(edits) {
+            Ok(()) => true,
+            Err(reason) => {
+                godot_error!("{}{}", REJECT, reason);
+                false
+            }
+        }
+    }
 
-            return false;
-        };
-
+    fn try_submit_edits(
+        &mut self,
+        edits: Result<Vec<MicroChunkEdit>, String>,
+    ) -> Result<(), String> {
+        let chunks = edits?;
+        let world = self
+            .world
+            .as_mut()
+            .ok_or_else(|| String::from("no world is loaded"))?;
         let mut voxel_edits: Vec<VoxelEdit> = Vec::new();
 
         for chunk in &chunks {
-            match chunk.diff(world) {
-                Ok(edits) => voxel_edits.extend(edits),
-                Err(err) => {
-                    godot_error!("{}{}", REJECT, err);
-
-                    return false;
-                }
-            }
+            voxel_edits.extend(chunk.diff(world).map_err(|err| err.to_string())?);
         }
 
-        let planned = match edit_world(world, &voxel_edits, &self.world_chunks) {
-            Ok(planned) => planned,
-            Err(err) => {
-                godot_error!("{}{}", REJECT, err);
-
-                return false;
-            }
-        };
-
-        self.apply_batch(planned)
-    }
-
-    /// Callers must not hold the pipeline lock. This method acquires it, and
-    /// reacquiring it on the same thread deadlocks.
-    fn apply_batch(&mut self, planned: batch::Batch) -> bool {
-        let Some(pipeline) = &self.pipeline else {
-            return false;
-        };
-
-        let submitted = lock(pipeline)
+        let planned =
+            edit_world(world, &voxel_edits, &self.world_chunks).map_err(|err| err.to_string())?;
+        let session = self
+            .session
+            .as_ref()
+            .ok_or_else(|| String::from("the edit queue rejected the batch"))?;
+        session
+            .pipeline
             .input()
             .submit_batch(planned.snapshots)
-            .is_ok();
+            .map_err(|_| String::from("the edit queue rejected the batch"))?;
 
-        if submitted {
-            self.world_chunks = planned.tracked;
-        }
+        self.world_chunks = planned.tracked;
 
-        submitted
+        Ok(())
     }
 
     pub(super) fn validate_edits(edits: &Array<Variant>) -> Result<Vec<MicroChunkEdit>, String> {
-        let mut chunks = Vec::with_capacity(edits.len());
+        edits
+            .iter_shared()
+            .enumerate()
+            .map(|(index, edit)| {
+                let fields = edit
+                    .try_to::<VarDictionary>()
+                    .map_err(|_| format!("edit {index} is not a Dictionary"))?;
+                let coords = Self::read_field::<Vector3i>(&fields, index, "coords")?;
+                let mask = Self::read_field::<PackedByteArray>(&fields, index, "mask")?;
+                let materials = Self::read_field::<PackedByteArray>(&fields, index, "materials")?;
 
-        for (index, edit) in edits.iter_shared().enumerate() {
-            let fields = edit
-                .try_to::<VarDictionary>()
-                .map_err(|_| format!("edit {index} is not a Dictionary"))?;
-
-            let coords = Self::read_field::<Vector3i>(&fields, index, "coords")?;
-            let mask = Self::read_field::<PackedByteArray>(&fields, index, "mask")?;
-            let materials = Self::read_field::<PackedByteArray>(&fields, index, "materials")?;
-
-            chunks.push(Self::validate_edit(coords, &mask, &materials)?);
-        }
-
-        Ok(chunks)
+                Self::validate_edit(coords, &mask, &materials)
+            })
+            .collect()
     }
 
     fn read_field<T: FromGodot>(
@@ -469,8 +396,6 @@ impl AtlasRtView {
             .map_err(|_| format!("edit {index} field {name} has the wrong type"))
     }
 
-    /// The Seed and extent as the job's Generation parameters, with the
-    /// Seed's bits reinterpreted from the host's signed integer.
     pub(super) const fn generation_params(seed: i64, extent: Vector3i) -> GenerationParams {
         GenerationParams::new(
             seed.cast_unsigned(),
@@ -483,48 +408,17 @@ impl AtlasRtView {
         mask: &PackedByteArray,
         materials: &PackedByteArray,
     ) -> Result<MicroChunkEdit, String> {
-        let half = LATTICE_HALF_EXTENT.cast_signed();
-        let inside = coords.x >= -half
-            && coords.x < half
-            && coords.y >= -half
-            && coords.y < half
-            && coords.z >= -half
-            && coords.z < half;
+        let origin = glam::IVec3::new(coords.x, coords.y, coords.z);
 
-        if !inside {
-            return Err(format!("coords {coords} outside the lattice"));
-        }
-
-        let chunk_step = MICRO_CHUNK_LENGTH.cast_signed();
-        let multiples =
-            coords.x % chunk_step == 0 && coords.y % chunk_step == 0 && coords.z % chunk_step == 0;
-
-        if !multiples {
-            return Err(format!("coords {coords} not a multiple of 8"));
-        }
-
-        if mask.len() != MICRO_BYTES {
-            return Err(format!(
-                "mask has {} bytes; expected {MICRO_BYTES}",
-                mask.len()
-            ));
-        }
-
-        let mut mask_bytes = [0u8; MICRO_BYTES];
-
-        for (index, byte) in mask.to_vec().iter().copied().enumerate() {
-            if let Some(entry) = mask_bytes.get_mut(index) {
-                *entry = byte;
-            }
-        }
+        let mask_bytes: [u8; MICRO_BYTES] = mask
+            .as_slice()
+            .try_into()
+            .map_err(|_| format!("mask has {} bytes; expected {MICRO_BYTES}", mask.len()))?;
 
         let chunk =
             MicroChunk::new(mask_bytes, materials.to_vec()).map_err(|error| error.to_string())?;
 
-        Ok(MicroChunkEdit {
-            origin: glam::IVec3::new(coords.x, coords.y, coords.z),
-            chunk,
-        })
+        Ok(MicroChunkEdit { origin, chunk })
     }
 }
 
@@ -801,5 +695,23 @@ mod tests {
         let params = View::generation_params(-1, Vector3i::new(8, 1, 8));
 
         assert_eq!(params.seed, u64::MAX);
+    }
+
+    #[test]
+    fn render_mode_codes_round_trip() {
+        use crate::view::api::AtlasRtView as View;
+        use atlas_rt::render::pipeline::task::RenderMode;
+
+        for (code, mode) in [
+            (0, RenderMode::Voxel),
+            (1, RenderMode::Hull),
+            (2, RenderMode::Normal),
+        ] {
+            assert_eq!(View::render_mode_from_code(code), Some(mode));
+            assert_eq!(View::render_mode_code(mode), code);
+        }
+
+        assert_eq!(View::render_mode_from_code(-1), None);
+        assert_eq!(View::render_mode_from_code(3), None);
     }
 }

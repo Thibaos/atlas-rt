@@ -8,9 +8,6 @@ use crate::sim::profile::PlayerProfile;
 use super::contact::{self, Axis};
 use super::field::Field;
 
-/// The vertical velocity and the jump edge waiting for a grounded tick. The
-/// edge dies at its buffer deadline, so only one press can ever launch.
-#[derive(Clone, Copy, Debug)]
 pub(in crate::sim) struct Controller {
     velocity_y: f32,
     pending_jump: Option<Instant>,
@@ -24,28 +21,14 @@ impl Controller {
         }
     }
 
-    /// The activation reset: a respawned player falls from rest with no edge.
-    pub(in crate::sim) const fn reset(&mut self) {
-        self.velocity_y = 0.0;
-        self.pending_jump = None;
-    }
-
-    /// The pause drop: the buffered edge goes with the buffered input, while
-    /// the velocity carries through the freeze.
     pub(in crate::sim) const fn discard_jump(&mut self) {
         self.pending_jump = None;
     }
 
-    /// Sticks a rising transition into the buffer, so several transitions in
-    /// one update collapse to the newest.
     pub(in crate::sim) fn buffer_jump(&mut self, edge: Instant) {
         self.pending_jump = Some(self.pending_jump.map_or(edge, |held| held.max(edge)));
     }
 
-    /// Resolves one tick: depenetrate, launch or fall, sweep x and z with a
-    /// step on grounded contact, then hold or sweep y, and report the
-    /// grounded state the sweeps left behind. The y hold rounds the feet
-    /// onto the face, the same snap a landing sweep performs.
     pub(in crate::sim) fn advance(
         &mut self,
         field: &Field,
@@ -57,17 +40,38 @@ impl Controller {
         let dt = 1.0 / profile.tick_rate as f32;
         let fall = profile.gravity * dt;
         let mut feet = escape(field, player.feet, profile);
-
         let grounded = contact::grounded(field, feet, profile);
+        let stale = self
+            .pending_jump
+            .is_some_and(|edge| now.saturating_duration_since(edge) > profile.jump_buffer);
+        let launched = self.pending_jump.is_some() && !stale && grounded;
 
-        if !self.launch(profile, grounded, now) {
-            self.velocity_y -= fall;
+        if stale || launched {
+            self.pending_jump = None;
         }
 
-        let (dx, dz) = stride(movement, profile, dt);
+        self.velocity_y = if launched {
+            profile.jump_velocity
+        } else {
+            self.velocity_y - fall
+        };
 
-        feet = sweep_and_step(field, feet, profile, Axis::X, dx, grounded);
-        feet = sweep_and_step(field, feet, profile, Axis::Z, dz, grounded);
+        let movement = if movement.length_squared() > 1.0 {
+            movement.normalize()
+        } else {
+            movement
+        };
+        let stride = movement * (profile.move_speed * dt);
+
+        for (axis, delta) in [(Axis::X, stride.x), (Axis::Z, stride.y)] {
+            let (swept, hit) = contact::sweep(field, feet, profile, axis, delta);
+
+            feet = if let (Some(cell), true) = (hit, grounded) {
+                step(field, feet, profile, axis, delta, cell).unwrap_or(swept)
+            } else {
+                swept
+            };
+        }
 
         let dy = self.velocity_y * dt;
 
@@ -87,75 +91,8 @@ impl Controller {
         player.feet = feet;
         player.grounded = contact::grounded(field, feet, profile);
     }
-
-    /// Consumes the buffered edge on the first grounded tick that runs it
-    /// inside the buffer deadline. A tick that is still airborne holds it for
-    /// the landing, and one past the deadline drops it unread.
-    fn launch(&mut self, profile: PlayerProfile, grounded: bool, now: Instant) -> bool {
-        let Some(edge) = self.pending_jump else {
-            return false;
-        };
-
-        if now.saturating_duration_since(edge) > profile.jump_buffer {
-            self.pending_jump = None;
-
-            return false;
-        }
-
-        if !grounded {
-            return false;
-        }
-
-        self.pending_jump = None;
-        self.velocity_y = profile.jump_velocity;
-
-        true
-    }
 }
 
-/// The world-space x and z a frame's key state asks for: normalized to the
-/// unit disc, then scaled by the profile move speed over one tick.
-fn stride(movement: Vec2, profile: PlayerProfile, dt: f32) -> (f32, f32) {
-    let clamped = if movement.length_squared() > 1.0 {
-        movement.normalize()
-    } else {
-        movement
-    };
-
-    let scale = profile.move_speed * dt;
-
-    (clamped.x * scale, clamped.y * scale)
-}
-
-/// Sweeps `axis` by `delta`, then climbs the contact when the tick started
-/// grounded: the raised sweep when both refusal boxes stay clear, the sweep
-/// alone when any of them refuses.
-fn sweep_and_step(
-    field: &Field,
-    feet: Vec3,
-    profile: PlayerProfile,
-    axis: Axis,
-    delta: f32,
-    grounded: bool,
-) -> Vec3 {
-    let (swept, contact) = contact::sweep(field, feet, profile, axis, delta);
-
-    if !grounded {
-        return swept;
-    }
-
-    let Some(cell) = contact else {
-        return swept;
-    };
-
-    step(field, feet, profile, axis, delta, cell).unwrap_or(swept)
-}
-
-/// The whole step: refused outright, never committed and cleaned up, when
-/// the rise box or the destination body box blocks, or when the raised
-/// sweep does not land resting. The rise box is the footprint as tall as
-/// this step's actual rise on the head at the current position, and the
-/// destination box is the full body at the advanced feet.
 fn step(
     field: &Field,
     feet: Vec3,
@@ -187,8 +124,6 @@ fn step(
     contact::grounded(field, advanced, profile).then_some(advanced)
 }
 
-/// The nearest clear position the overlapping cells allow, up first and the
-/// five remaining exits ordered by distance. No clear exit keeps the overlap.
 fn escape(field: &Field, feet: Vec3, profile: PlayerProfile) -> Vec3 {
     let hits: Vec<IVec3> = contact::overlapping(field, feet, profile).collect();
 
@@ -196,66 +131,46 @@ fn escape(field: &Field, feet: Vec3, profile: PlayerProfile) -> Vec3 {
         return feet;
     }
 
-    let (min, max) = contact::bounds(feet, profile);
-    let up = exit(Axis::Y, true, &hits, min.y, max.y);
+    let up = exit(Axis::Y, true, &hits, feet, profile);
     let mut sides = [
-        exit(Axis::X, true, &hits, min.x, max.x),
-        exit(Axis::X, false, &hits, min.x, max.x),
-        exit(Axis::Z, true, &hits, min.z, max.z),
-        exit(Axis::Z, false, &hits, min.z, max.z),
-        exit(Axis::Y, false, &hits, min.y, max.y),
-    ];
+        (Axis::X, true),
+        (Axis::X, false),
+        (Axis::Z, true),
+        (Axis::Z, false),
+        (Axis::Y, false),
+    ]
+    .map(|(axis, positive)| exit(axis, positive, &hits, feet, profile));
 
-    sides.sort_by(|a, b| a.distance.total_cmp(&b.distance));
+    sides.sort_by(|a, b| a.1.abs().total_cmp(&b.1.abs()));
 
-    for candidate in std::iter::once(up).chain(sides) {
-        let moved = candidate.apply(feet);
-
-        if contact::overlapping(field, moved, profile).next().is_none() {
-            return moved;
-        }
-    }
-
-    feet
+    std::iter::once(up)
+        .chain(sides)
+        .map(|(axis, offset)| axis.set(feet, axis.get(feet) + offset))
+        .find(|moved| {
+            contact::overlapping(field, *moved, profile)
+                .next()
+                .is_none()
+        })
+        .unwrap_or(feet)
 }
 
-/// One way out of a set of overlapping cells: the distance that lifts the box
-/// clear of them along one axis, in one direction.
-struct Exit {
+fn exit(
     axis: Axis,
     positive: bool,
-    distance: f32,
-}
-
-impl Exit {
-    const fn apply(self, feet: Vec3) -> Vec3 {
-        let value = self.axis.get(feet);
-        let moved = if self.positive {
-            value + self.distance
-        } else {
-            value - self.distance
-        };
-
-        self.axis.set(feet, moved)
-    }
-}
-
-fn exit(axis: Axis, positive: bool, hits: &[IVec3], min: f32, max: f32) -> Exit {
+    hits: &[IVec3],
+    feet: Vec3,
+    profile: PlayerProfile,
+) -> (Axis, f32) {
     let coordinates = hits.iter().map(|cell| axis.coordinate(*cell));
-
-    let distance = if positive {
+    let offset = if positive {
         let top = coordinates.fold(i32::MIN, i32::max);
 
-        top.saturating_add(1) as f32 - min
+        top.saturating_add(1) as f32 - axis.min(feet, profile)
     } else {
         let bottom = coordinates.fold(i32::MAX, i32::min);
 
-        max - bottom as f32
+        bottom as f32 - axis.max(feet, profile)
     };
 
-    Exit {
-        axis,
-        positive,
-        distance,
-    }
+    (axis, offset)
 }
