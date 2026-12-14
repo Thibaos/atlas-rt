@@ -42,7 +42,41 @@ pub struct CaptureRequest {
 
 pub const DEFAULT_CAPTURE_EXTENT: [u32; 2] = [1280, 720];
 
-pub fn parse(args: &[String]) -> Result<Launch, String> {
+pub enum Command {
+    Launch(Launch),
+    Help,
+}
+
+pub const HELP: &str = "\
+Usage: atlas-rt [OPTIONS]
+
+World:
+  --world <path>            Load a .vox file under crates/atlas-rt/assets/
+  --world-type <type>       terrain (default), sand-ball, or raining
+  --seed <integer>          Generate a world from this signed or unsigned seed
+  --extent <integer>        Bound generated terrain to a square of this many cells
+  --ao <integer>            Ambient occlusion samples, 0 to 16 (default 4)
+
+Simulation and camera:
+  --fly                     Free the camera and keep the simulation running
+  --no-sim                  Run no simulation thread
+
+Capture:
+  --capture <path>          Render one frame to a PNG and exit
+  --size <width>x<height>   Capture extent (default 1280x720)
+  --ticks <n>               Simulation ticks before the capture (default 0)
+  --eye <x,y,z>             Capture camera position (needs --target)
+  --target <x,y,z>          Capture camera target (needs --eye)
+
+Other:
+  --help                    Show this help and exit
+";
+
+pub fn parse(args: &[String]) -> Result<Command, String> {
+    if args.iter().any(|arg| arg == "--help") {
+        return Ok(Command::Help);
+    }
+
     let mut world = None;
     let mut world_type = None;
     let mut seed = None;
@@ -121,13 +155,13 @@ pub fn parse(args: &[String]) -> Result<Launch, String> {
         }
     };
 
-    Ok(Launch {
+    Ok(Command::Launch(Launch {
         request,
         ao_samples,
         free_camera,
         no_sim,
         capture,
-    })
+    }))
 }
 
 fn random_seed() -> u64 {
@@ -217,7 +251,41 @@ mod tests {
     }
 
     fn launch(values: &[&str]) -> Launch {
-        parse(&args(values)).unwrap_or_else(|error| panic!("{error}"))
+        match parse(&args(values)) {
+            Ok(Command::Launch(launch)) => launch,
+            Ok(Command::Help) => panic!("--help must not launch"),
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    #[test]
+    fn help_flag_returns_help() {
+        assert!(matches!(parse(&args(&["--help"])), Ok(Command::Help)));
+        assert!(matches!(
+            parse(&args(&["--help", "--seed", "7"])),
+            Ok(Command::Help)
+        ));
+    }
+
+    #[test]
+    fn help_lists_every_flag_the_parser_accepts() {
+        for flag in [
+            "--world",
+            "--world-type",
+            "--seed",
+            "--extent",
+            "--ao",
+            "--fly",
+            "--no-sim",
+            "--capture",
+            "--size",
+            "--ticks",
+            "--eye",
+            "--target",
+            "--help",
+        ] {
+            assert!(HELP.contains(flag), "the help omits {flag}");
+        }
     }
 
     #[test]

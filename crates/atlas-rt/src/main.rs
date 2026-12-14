@@ -7,7 +7,14 @@ fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
 
     let args: Vec<String> = std::env::args().collect();
-    let launch = launch::parse(&args).map_err(anyhow::Error::msg)?;
+    let launch = match launch::parse(&args).map_err(anyhow::Error::msg)? {
+        launch::Command::Help => {
+            print!("{}", launch::HELP);
+
+            return Ok(());
+        }
+        launch::Command::Launch(launch) => launch,
+    };
 
     if let Some(request) = &launch.capture {
         return capture::run(&launch, request);

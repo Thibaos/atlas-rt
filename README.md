@@ -31,7 +31,7 @@ for the junction setup.
 
 `cargo run -p atlas-rt` runs the standalone binary. It takes these flags. An
 unrecognized flag is ignored, and a flag that needs a value and has none is
-refused. There is no `--help`: it is unrecognized, so it starts an ordinary run.
+refused. `--help` prints every flag and exits.
 
 | Flag | What it does |
 | --- | --- |
@@ -47,6 +47,7 @@ refused. There is no `--help`: it is unrecognized, so it starts an ordinary run.
 | `--ticks <n>` | The simulation ticks a capture advances before it draws its frame. Defaults to 0. |
 | `--eye <x,y,z>` | The camera a capture draws from. Needs `--target`, and replaces the camera the run would use. |
 | `--target <x,y,z>` | The point a capture's camera looks at. |
+| `--help` | Prints every flag and exits. |
 
 A run with no `--world`, no `--seed` and no `--world-type` generates terrain from
 a random Seed and logs that Seed, so a logged Seed repeats a World:
