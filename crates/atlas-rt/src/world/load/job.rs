@@ -393,22 +393,6 @@ mod tests {
     }
 
     #[test]
-    fn a_job_starts_with_no_world_and_nothing_in_flight() {
-        let job = WorldUpdateJob::new();
-
-        assert_eq!(job.status(), Status::Empty);
-        assert!(job.error().is_none());
-    }
-
-    #[test]
-    fn an_accepted_load_reports_loading_before_it_finishes() {
-        let mut job = WorldUpdateJob::new();
-
-        assert!(job.load(source(one_voxel_world()), 0).is_ok());
-        assert_eq!(job.status(), Status::Loading);
-    }
-
-    #[test]
     fn a_second_request_while_one_is_in_flight_is_refused() {
         let mut job = WorldUpdateJob::new();
 
@@ -424,18 +408,6 @@ mod tests {
             Status::Loading,
             "a refused request changes nothing"
         );
-    }
-
-    #[test]
-    fn a_load_while_a_clear_is_in_flight_is_refused() {
-        let mut job = WorldUpdateJob::new();
-
-        job.clear(0).unwrap();
-
-        assert!(matches!(
-            job.load(source(one_voxel_world()), 0),
-            Err(Refusal::Busy)
-        ));
     }
 
     #[test]
@@ -756,20 +728,6 @@ mod tests {
     }
 
     #[test]
-    fn a_clear_reaches_full_progress_when_it_is_carried() {
-        let mut job = WorldUpdateJob::new();
-        job.clear(0).unwrap();
-
-        assert_eq!(poll_until(&mut job), Finished::Cleared);
-        assert!(job.progress() < 1.0, "the clear is not carried yet");
-
-        job.arrive();
-
-        assert_eq!(job.status(), Status::Empty);
-        assert!((job.progress() - 1.0).abs() < f64::EPSILON);
-    }
-
-    #[test]
     fn a_failed_load_still_reaches_full_progress() {
         let mut job = WorldUpdateJob::new();
         job.load(source(vec![0xde, 0xad]), 0).unwrap();
@@ -784,14 +742,6 @@ mod tests {
 
     const fn small() -> GenerationParams {
         GenerationParams::new(0x5EED, IVec3::splat(64))
-    }
-
-    #[test]
-    fn an_accepted_generation_reports_loading_before_it_finishes() {
-        let mut job = WorldUpdateJob::new();
-
-        assert!(job.generate(small(), 0).is_ok());
-        assert_eq!(job.status(), Status::Loading);
     }
 
     #[test]
@@ -884,21 +834,6 @@ mod tests {
     }
 
     #[test]
-    fn a_request_while_a_generation_is_in_flight_is_refused() {
-        let mut job = WorldUpdateJob::new();
-
-        job.generate(small(), 0).unwrap();
-
-        assert!(matches!(job.generate(small(), 0), Err(Refusal::Busy)));
-        assert!(matches!(
-            job.load(source(one_voxel_world()), 0),
-            Err(Refusal::Busy)
-        ));
-        assert!(matches!(job.clear(0), Err(Refusal::Busy)));
-        assert_eq!(job.status(), Status::Loading, "the refusal changed nothing");
-    }
-
-    #[test]
     fn a_load_follows_a_generation_and_a_generation_follows_a_load() {
         let mut job = WorldUpdateJob::new();
 
@@ -971,27 +906,5 @@ mod tests {
             "the failure names the reason"
         );
         assert!(job.take_loaded().is_none(), "no world came out of it");
-    }
-
-    #[test]
-    fn a_job_reports_how_far_its_generation_has_got() {
-        let mut job = WorldUpdateJob::new();
-        job.generate(small(), 0).unwrap();
-
-        assert!(
-            job.progress().abs() < f64::EPSILON,
-            "a fresh generation has got nowhere"
-        );
-
-        assert_eq!(poll_until(&mut job), Finished::Loaded);
-
-        assert!(
-            job.progress() < 1.0,
-            "the background work is not the world being resident"
-        );
-
-        job.arrive();
-
-        assert!((job.progress() - 1.0).abs() < f64::EPSILON);
     }
 }

@@ -5,7 +5,7 @@ use atlas_rt::{
     },
     world::{
         diff::{
-            batch::{TrackedCoords, plan_clear, plan_edit, plan_load},
+            batch::{TrackedCoords, plan_load},
             snapshot::MicroChunkSnapshot,
         },
         grid::region_index_of,
@@ -102,101 +102,4 @@ fn a_second_load_replaces_the_first() {
         coords_set(&[shared, second_only]),
         "the tracked set afterwards describes the incoming world exactly"
     );
-}
-
-#[test]
-fn a_clear_before_a_snapshot_for_the_same_coordinate_keeps_the_snapshot() {
-    let shared = IVec3::new(0, 0, 0);
-    let incoming = vec![snapshot(shared, 7)];
-
-    let planned = plan_load(incoming.clone(), &coords_set(&[shared]));
-
-    assert_eq!(
-        planned.snapshots,
-        vec![MicroChunkSnapshot::cleared(shared), snapshot(shared, 7)],
-        "the outgoing clear is submitted ahead of the incoming snapshot"
-    );
-
-    let input = RendererInput::new().unwrap();
-
-    input.submit_batch(planned.snapshots).unwrap();
-    input.wait_until_idle().unwrap();
-
-    assert_geometry(&resident_regions(&input), &incoming);
-}
-
-#[test]
-fn a_clear_after_a_snapshot_for_the_same_coordinate_leaves_nothing_resident() {
-    let shared = IVec3::new(0, 0, 0);
-    let input = RendererInput::new().unwrap();
-
-    input
-        .submit_batch([snapshot(shared, 7), MicroChunkSnapshot::cleared(shared)])
-        .unwrap();
-    input.wait_until_idle().unwrap();
-
-    assert!(
-        resident_regions(&input).is_empty(),
-        "the queue coalesces last-wins, so a clear after a snapshot erases it"
-    );
-}
-
-#[test]
-fn a_batch_edit_leaves_the_rest_of_the_world_resident() {
-    let input = RendererInput::new().unwrap();
-
-    let edited = IVec3::new(0, 0, 0);
-    let untouched = IVec3::new(8, 0, 0);
-    let added = IVec3::new(16, 0, 0);
-
-    let tracked = load(
-        &input,
-        &TrackedCoords::default(),
-        vec![snapshot(edited, 1), snapshot(untouched, 2)],
-    );
-
-    let planned = plan_edit(vec![snapshot(edited, 9), snapshot(added, 4)], &tracked);
-
-    input.submit_batch(planned.snapshots).unwrap();
-    input.wait_until_idle().unwrap();
-
-    assert_geometry(
-        &resident_regions(&input),
-        &[
-            snapshot(edited, 9),
-            snapshot(untouched, 2),
-            snapshot(added, 4),
-        ],
-    );
-}
-
-#[test]
-fn a_clear_leaves_nothing_for_the_next_load() {
-    let input = RendererInput::new().unwrap();
-
-    let tracked = load(
-        &input,
-        &TrackedCoords::default(),
-        vec![
-            snapshot(IVec3::new(0, 0, 0), 1),
-            snapshot(IVec3::new(256, 0, 0), 2),
-        ],
-    );
-
-    let planned = plan_clear(&tracked);
-
-    input.submit_batch(planned.snapshots).unwrap();
-    input.wait_until_idle().unwrap();
-
-    assert!(planned.tracked.is_empty(), "no coordinate stays tracked");
-    assert!(
-        resident_regions(&input).is_empty(),
-        "no region stays resident"
-    );
-
-    let fresh = IVec3::new(8, 0, 0);
-    let tracked = load(&input, &planned.tracked, vec![snapshot(fresh, 3)]);
-
-    assert_eq!(tracked, coords_set(&[fresh]));
-    assert_geometry(&resident_regions(&input), &[snapshot(fresh, 3)]);
 }

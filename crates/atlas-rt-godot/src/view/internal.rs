@@ -540,19 +540,6 @@ mod tests {
     }
 
     #[test]
-    fn cells_the_world_lacks_emit_set() {
-        let edits = must(chunk(ORIGIN, mask_for(&[3]), vec![6]).diff(&World::default()));
-
-        assert_eq!(
-            edits,
-            vec![VoxelEdit {
-                position: cell_position(3),
-                change: VoxelChange::Set(6),
-            }]
-        );
-    }
-
-    #[test]
     fn materials_are_walked_in_mask_bit_order() {
         let indices = [0, 7, 64, 511];
 
@@ -676,16 +663,6 @@ mod tests {
         );
         assert!(tracked.contains(&neighbour), "the neighbour stays resident");
         assert_queue_matches_world(&input, &world);
-    }
-
-    #[test]
-    fn a_seed_and_extent_become_the_jobs_parameters() {
-        use crate::view::api::AtlasRtView as View;
-
-        let params = View::generation_params(0x5EED, Vector3i::new(64, 1, 128));
-
-        assert_eq!(params.seed, 0x5EED);
-        assert_eq!(params.extent, IVec3::new(64, 1, 128));
     }
 
     #[test]

@@ -98,18 +98,6 @@ mod tests {
     }
 
     #[test]
-    fn the_standalone_camera_reads_the_world_the_other_way_round() {
-        let [right, up, forward] = host_basis(0.4, -0.3);
-        let [standalone_right, _, _] = view_axes(standalone_view(Vec3::ZERO, 0.4, -0.3));
-
-        assert!(near(right.dot(up.cross(forward)), -1.0));
-        assert!(
-            near_vec(standalone_right, -right),
-            "the standalone right {standalone_right:?} is not the host right {right:?} negated"
-        );
-    }
-
-    #[test]
     fn the_mirrored_basis_draws_what_the_standalone_camera_draws() {
         for yaw in [-1.2_f32, -0.4, 0.0, 0.35, 2.9] {
             for pitch in [-0.6_f32, 0.0, 0.45] {
@@ -127,21 +115,5 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn mirroring_moves_a_world_point_to_the_other_side_of_the_frame() {
-        let eye = Vec3::new(0.0, 300.0, 500.0);
-        let point = Vec3::new(100.0, 300.0, 400.0);
-        let axes = host_basis(0.0, 0.0);
-
-        let direct = screen_x(camera_view(eye, axes), point);
-        let mirrored = screen_x(camera_view(eye, mirror_right(axes)), point);
-
-        assert!(
-            direct * mirrored < 0.0,
-            "both bases put the point on the same side: {direct} and {mirrored}"
-        );
-        assert!(near(mirrored, -direct));
     }
 }

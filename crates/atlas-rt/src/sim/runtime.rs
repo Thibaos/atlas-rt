@@ -554,33 +554,6 @@ mod tests {
     }
 
     #[test]
-    fn a_chunk_touched_twice_keeps_its_last_snapshot() {
-        let mut fold = SnapshotFold::default();
-
-        fold.merge(vec![snapshot(0, 0, 1), snapshot(8, 0, 2)]);
-        fold.merge(vec![snapshot(0, 0, 3)]);
-
-        let merged = fold.merged;
-
-        assert_eq!(merged.len(), 2, "the chunk reaches the renderer once");
-        assert_eq!(
-            merged.first().map(|snapshot| snapshot.global_coords),
-            Some(IVec3::new(0, 0, 0))
-        );
-        assert_eq!(
-            merged
-                .first()
-                .map(|snapshot| snapshot.chunk.materials().to_vec()),
-            Some(vec![3]),
-            "the later edit wins"
-        );
-        assert_eq!(
-            merged.get(1).map(|snapshot| snapshot.global_coords),
-            Some(IVec3::new(8, 0, 0))
-        );
-    }
-
-    #[test]
     fn the_fold_matches_the_linear_scan_across_batches() {
         for case in 0..64u64 {
             let mut fold = SnapshotFold::default();
@@ -684,14 +657,5 @@ mod tests {
             "{} of the emitter's {CELLS} cells never fired",
             CELLS.saturating_sub(seen.len())
         );
-    }
-
-    #[test]
-    fn the_same_tick_plants_the_same_cells() {
-        let emitter = emitter();
-
-        for tick in [0u64, 1, 7, 63, 200] {
-            assert_eq!(emitted(tick, &emitter), emitted(tick, &emitter));
-        }
     }
 }

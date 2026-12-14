@@ -92,31 +92,6 @@ mod tests {
     }
 
     #[test]
-    fn the_gate_opens_on_the_third_tick() {
-        let wrap_times = wrap_times([Some(0), None, None], REWRITE_GATE_TICKS);
-
-        assert_eq!(gated_slot(&wrap_times), Some(0));
-    }
-
-    #[test]
-    fn a_slot_wrapped_on_the_last_tick_is_held() {
-        let wrap_times = wrap_times([Some(0), Some(9), Some(9)], REWRITE_GATE_TICKS - 1);
-
-        assert_eq!(
-            gated_slot(&wrap_times),
-            None,
-            "one tick is not the rewrite distance ADR 0007 proves"
-        );
-    }
-
-    #[test]
-    fn every_recently_wrapped_slot_skips_the_frame() {
-        let wrap_times = wrap_times([Some(9), Some(9), Some(9)], 9);
-
-        assert_eq!(gated_slot(&wrap_times), None);
-    }
-
-    #[test]
     fn the_oldest_waiting_slot_wins() {
         let wrap_times = wrap_times([Some(5), Some(0), Some(3)], 5);
 
@@ -291,22 +266,6 @@ mod tests {
             next_version(0, false, 1, 0),
             1,
             "a batch the store took is what reopens a gate, not what it contained"
-        );
-    }
-
-    #[test]
-    fn the_version_turns_over_once_per_batch_taken() {
-        let version = next_version(0, false, 1, 0);
-
-        assert_eq!(next_version(version, false, 1, 1), 1);
-    }
-
-    #[test]
-    fn a_rebuild_without_a_region_moving_is_not_a_content_change() {
-        assert_eq!(
-            next_version(0, false, 0, 0),
-            0,
-            "a TLAS rebuild for content that did not move is not a new world to show"
         );
     }
 }

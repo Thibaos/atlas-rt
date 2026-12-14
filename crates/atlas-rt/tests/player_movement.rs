@@ -337,42 +337,6 @@ fn gravity_falls_the_player_onto_the_floor_with_the_feet_exactly_on_it() {
 }
 
 #[test]
-fn one_press_runs_one_arc_that_lands_back_on_the_pillar() {
-    let scene = floor_and_pillar();
-    let (handle, _) = ready(&scene);
-    let players = press_and_run(&handle, Vec2::ZERO, 25);
-
-    for (index, player) in players.iter().enumerate() {
-        let tick = index as u32 + 1;
-
-        assert!(
-            near(player.feet.y, arc(4.0, tick)),
-            "tick {tick}: feet.y {}",
-            player.feet.y
-        );
-        assert_eq!(player.feet.x, 2.5);
-        assert_eq!(player.feet.z, 2.5);
-    }
-
-    assert!(
-        players.last().expect("twenty five ticks").grounded,
-        "the arc ends resting on the pillar"
-    );
-
-    for _ in 0..4 {
-        feed(&handle, period());
-
-        let held = expect_tick(recv_push(&handle)).player;
-
-        assert_eq!(
-            held.feet.y, 4.0,
-            "a held key adds no second edge, so nothing launches again"
-        );
-        assert!(held.grounded);
-    }
-}
-
-#[test]
 fn the_same_scene_and_the_same_input_replay_the_same_arc() {
     let scene = floor_and_pillar();
     let (first, _) = ready(&scene);

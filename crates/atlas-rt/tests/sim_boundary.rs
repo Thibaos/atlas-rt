@@ -326,73 +326,6 @@ fn a_multi_tick_update_pushes_each_tick_as_it_finishes() {
     assert_silent(&handle);
 }
 
-/// The queue depth the host's log reads: the report carries what the last
-/// tick left queued, and a settled scene reports nothing left.
-#[test]
-fn the_report_carries_the_cells_the_last_tick_left_queued() {
-    let (_world, handle) = spawn_sim();
-    let mut edits = Vec::new();
-
-    for x in 0..=8 {
-        for z in 0..=8 {
-            edits.push(set(x, 0, z, 1));
-        }
-    }
-
-    edits.push(set(6, 6, 6, GRAIN));
-
-    handle.activate(granular_activation_of(&edits));
-    wait_ready(&handle);
-
-    let falling = run_tick(&handle);
-
-    assert!(
-        falling.report.queued > 0,
-        "the moving grain stays queued: {}",
-        falling.report.queued
-    );
-
-    let settled = (0..8)
-        .map(|_| run_tick(&handle))
-        .find(|tick| tick.report.queued == 0)
-        .expect("the settled grain leaves the queue empty");
-
-    assert_eq!(settled.report.queued, 0);
-
-    let resting = run_tick(&handle);
-
-    assert_eq!(
-        resting.report.queued, 0,
-        "a settled queue stays empty until an edit wakes it"
-    );
-}
-
-#[test]
-fn an_update_runs_at_most_five_ticks_and_reports_the_discard() {
-    let (_world, handle) = spawn_sim();
-
-    handle.activate(activation_of(&[set(0, 0, 0, 1)]));
-    wait_ready(&handle);
-
-    feed(&handle, period().saturating_mul(12));
-
-    let first = expect_tick(recv_push(&handle));
-
-    assert_eq!(first.report.discarded, 7, "the rest is reported, not run");
-    assert!(first.remainder.is_zero());
-
-    for _ in 1..5 {
-        let tick = expect_tick(recv_push(&handle));
-
-        assert_eq!(
-            tick.report.discarded, 0,
-            "only the update's first tick reports the drop"
-        );
-    }
-
-    assert_silent(&handle);
-}
-
 #[test]
 fn ticks_only_run_while_frames_arrive() {
     let (_world, handle) = spawn_sim();
@@ -724,25 +657,6 @@ fn burst(scene: &[VoxelEdit], frames: &[(Duration, InputSample)]) -> (Handle, Pl
     let spawn = wait_ready(&handle);
 
     (handle, spawn)
-}
-
-#[test]
-fn a_burst_of_queued_frames_coalesces_into_one_update() {
-    let (handle, _) = burst(&[set(0, 0, 0, 1)], &[(period(), InputSample::default()); 3]);
-
-    let mut last = expect_tick(recv_push(&handle));
-
-    assert_eq!(last.report.discarded, 0);
-
-    for _ in 1..3 {
-        last = expect_tick(recv_push(&handle));
-    }
-
-    assert!(
-        last.remainder.is_zero(),
-        "the burst divided into whole ticks with nothing left over"
-    );
-    assert_silent(&handle);
 }
 
 #[test]

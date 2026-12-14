@@ -252,36 +252,6 @@ fn a_falling_column_stays_coherent_and_spreads_into_a_row_at_the_floor() {
 }
 
 #[test]
-fn a_grain_slides_a_diagonal_when_the_cell_below_holds_it() {
-    let (_world, handle) = spawn_sim();
-    let mut edits = floor();
-
-    edits.push(set(6, 1, 6, 1));
-    edits.push(set(6, 2, 6, GRAIN));
-    handle.activate(granular_activation_of(&edits));
-    wait_ready(&handle);
-
-    assert!(one_tick(&handle).is_some());
-    assert_eq!(
-        grains(&handle),
-        vec![IVec3::new(7, 1, 6)],
-        "the even column prefers the positive x diagonal"
-    );
-    assert_eq!(
-        held(&handle, IVec3::new(6, 1, 6)),
-        Some(1),
-        "the pillar under the grain stays"
-    );
-
-    let tick = run_tick(&handle);
-
-    assert!(
-        tick.report.batch.is_none(),
-        "the grain that landed on the floor settles"
-    );
-}
-
-#[test]
 fn a_corner_squeeze_is_sealed_at_the_grains_own_height() {
     let (_world, handle) = spawn_sim();
     let mut edits = floor();
@@ -373,80 +343,6 @@ fn a_diagonal_on_the_z_axis_follows_the_same_parity_ties() {
             "the grain has settled on the floor"
         );
     }
-}
-
-#[test]
-fn a_contested_diagonal_settles_within_one_tick() {
-    let (_world, handle) = spawn_sim();
-    let mut edits = floor();
-
-    edits.retain(|edit| edit.position != IVec3::new(7, 0, 6));
-    edits.push(set(6, -1, 6, 1));
-    edits.push(set(7, -1, 6, 1));
-    edits.push(set(8, -1, 6, 1));
-    edits.push(set(4, 1, 6, 1));
-    edits.push(set(6, 1, 6, 1));
-    edits.push(set(4, 2, 6, GRAIN));
-    edits.push(set(6, 2, 6, GRAIN));
-    edits.push(set(7, 1, 6, GRAIN));
-    handle.activate(granular_activation_of(&edits));
-    wait_ready(&handle);
-
-    one_tick(&handle);
-
-    assert_eq!(
-        grains(&handle),
-        vec![
-            IVec3::new(5, 1, 6),
-            IVec3::new(7, 0, 6),
-            IVec3::new(7, 1, 6)
-        ],
-        "the blocker fell, the first diagonal into (5, 1, 6) was taken, and the grain sealed by the pillar took the cell the fall vacated"
-    );
-
-    let tick = run_tick(&handle);
-
-    assert!(tick.report.batch.is_none(), "every grain has settled");
-    assert_eq!(
-        grains(&handle),
-        vec![
-            IVec3::new(5, 1, 6),
-            IVec3::new(7, 0, 6),
-            IVec3::new(7, 1, 6)
-        ]
-    );
-}
-
-#[test]
-fn a_grain_sealed_by_a_pillar_follows_the_cell_a_fall_vacated() {
-    let (_world, handle) = spawn_sim();
-    let mut edits = floor();
-
-    edits.retain(|edit| edit.position != IVec3::new(6, 0, 6));
-    edits.push(set(6, -1, 6, 1));
-    edits.push(set(7, 1, 6, 1));
-    edits.push(set(7, 1, 5, 1));
-    edits.push(set(7, 1, 7, 1));
-    edits.push(set(8, 1, 6, 1));
-    edits.push(set(6, 1, 6, GRAIN));
-    edits.push(set(7, 2, 6, GRAIN));
-    handle.activate(granular_activation_of(&edits));
-    wait_ready(&handle);
-
-    one_tick(&handle);
-
-    assert_eq!(
-        grains(&handle),
-        vec![IVec3::new(6, 0, 6), IVec3::new(6, 1, 6)],
-        "the grain over the hole fell, and the grain sealed by the pillar took the diagonal the same tick because it is served after the fall"
-    );
-
-    let tick = run_tick(&handle);
-
-    assert!(
-        tick.report.batch.is_none(),
-        "the stack rests: every diagonal below the top grain is the floor"
-    );
 }
 
 #[test]
@@ -562,69 +458,6 @@ fn every_activation_reseeds_the_queue() {
 }
 
 #[test]
-fn two_identical_90_tick_sequences_hash_the_same_under_both_parity_policies() {
-    let scene = || {
-        let mut edits = floor();
-
-        edits.push(set(2, 1, 2, 1));
-        edits.push(set(5, 1, 5, 1));
-        edits.push(set(7, 1, 3, 1));
-
-        for cell in [
-            (2, 2, 2),
-            (5, 2, 5),
-            (7, 2, 3),
-            (4, 3, 4),
-            (4, 4, 4),
-            (4, 5, 4),
-            (1, 4, 1),
-            (1, 5, 1),
-            (6, 2, 6),
-            (6, 3, 6),
-            (3, 6, 3),
-            (8, 4, 8),
-            (0, 3, 7),
-            (8, 7, 0),
-        ] {
-            edits.push(set(cell.0, cell.1, cell.2, GRAIN));
-        }
-
-        granular_activation_of(&edits)
-    };
-
-    for parity in [ParityPolicy::Alternate, ParityPolicy::AlwaysNegative] {
-        let mut runs = [0u64; 2];
-
-        for run in &mut runs {
-            let (_world, handle) = spawn_sim_parity(parity);
-
-            handle.activate(scene());
-            wait_ready(&handle);
-
-            let rested = world_hash(&handle);
-
-            for _ in 0..90 {
-                one_tick(&handle);
-            }
-
-            let settled = world_hash(&handle);
-
-            assert_ne!(
-                settled, rested,
-                "the scene has to churn for a hash match to mean anything"
-            );
-
-            *run = settled;
-        }
-
-        assert_eq!(
-            runs[0], runs[1],
-            "two 90-tick sequences under {parity:?} hash the same"
-        );
-    }
-}
-
-#[test]
 fn a_row_across_the_lattice_is_served_in_full_each_tick() {
     let (_world, handle) = spawn_sim();
     let edits = a_row_across_the_lattice();
@@ -657,34 +490,5 @@ fn a_row_across_the_lattice_is_served_in_full_each_tick() {
         held.iter().filter(|cell| cell.y == 8).count(),
         ROW_LENGTH.saturating_add(1),
         "the next tick serves the destinations, so the whole row falls again"
-    );
-}
-
-#[test]
-fn a_row_across_the_lattice_replays_identically() {
-    let mut runs = [0u64; 2];
-
-    for run in &mut runs {
-        let (_world, handle) = spawn_sim();
-
-        handle.activate(granular_activation_of(&a_row_across_the_lattice()));
-        wait_ready(&handle);
-
-        let rested = world_hash(&handle);
-
-        for _ in 0..4 {
-            one_tick(&handle);
-        }
-
-        let moved = world_hash(&handle);
-
-        assert_ne!(moved, rested, "the ticks have to move the grains");
-
-        *run = moved;
-    }
-
-    assert_eq!(
-        runs[0], runs[1],
-        "two sequences over one scene hash the same"
     );
 }

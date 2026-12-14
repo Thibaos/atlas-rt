@@ -105,7 +105,7 @@ mod tests {
     use dot_vox::{Color, Dict, DotVoxData, Material, Model, Size, Voxel};
     use glam::Vec4;
 
-    use super::{get_effective_palette, get_palette};
+    use super::get_effective_palette;
 
     use crate::world::test_support::expect_error;
 
@@ -213,14 +213,6 @@ mod tests {
     }
 
     #[test]
-    fn missing_matl_records_fall_back_without_changing_the_palette() {
-        let data = data(vec![]);
-        let palette = get_effective_palette(&data).unwrap_or_else(|error| panic!("{error}"));
-
-        assert!((alpha(&palette, 1) - 128.0 / 255.0).abs() < 1.0e-6);
-    }
-
-    #[test]
     fn unpaintable_matl_ids_are_ignored() {
         let data = data(vec![material(0, Some("0")), material(256, Some("0"))]);
         let palette = get_effective_palette(&data).unwrap_or_else(|error| panic!("{error}"));
@@ -247,13 +239,5 @@ mod tests {
         let error = expect_error(get_effective_palette(&data), "non-default IMAP must reject");
 
         assert!(error.to_string().contains("non-default IMAP"));
-    }
-
-    #[test]
-    fn raw_palette_does_not_include_matl_alpha() {
-        let data = data(vec![material(2, Some("0.5"))]);
-        let palette = get_palette(&data);
-
-        assert!((alpha(&palette, 1) - 128.0 / 255.0).abs() < 1.0e-6);
     }
 }

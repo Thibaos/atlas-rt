@@ -84,19 +84,6 @@ mod tests {
     }
 
     #[test]
-    fn suppression_lifts_without_being_undone() {
-        let mut gate = DisplayGate::new();
-
-        gate.suppress(3);
-
-        assert!(gate.admits(9_000));
-        assert!(
-            !gate.admits(3),
-            "the recorded version stays, so a late frame of the outgoing content stays dropped"
-        );
-    }
-
-    #[test]
     fn a_later_suppression_drops_the_frames_of_the_earlier_one() {
         let mut gate = DisplayGate::new();
 

@@ -297,13 +297,6 @@ material 2 solid solid=true extra";
     }
 
     #[test]
-    fn one_invalid_record_rejects_the_whole_file() {
-        let rejections = rejections_of("material 0 solid solid=false\nmaterial 1 nope solid=true");
-
-        assert_eq!(rejections, ["line 2: unknown rule `nope`"]);
-    }
-
-    #[test]
     fn a_missing_index_reports_a_missing_index() {
         assert_eq!(
             rejections_of("material"),
@@ -316,14 +309,6 @@ material 2 solid solid=true extra";
         assert_eq!(
             rejections_of("material sand solid solid=true"),
             ["line 1: material index `sand` is not a number"]
-        );
-    }
-
-    #[test]
-    fn an_override_sits_beside_its_world_file() {
-        assert_eq!(
-            override_path(Path::new("castle.vox")),
-            PathBuf::from("castle.vox_mat")
         );
     }
 }

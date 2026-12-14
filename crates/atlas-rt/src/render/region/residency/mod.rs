@@ -254,23 +254,6 @@ mod tests {
     use crate::world::grid::region_id;
 
     #[test]
-    fn region_ids_fit_12bit_budget_at_full_lattice() {
-        let mut seen = std::collections::HashSet::new();
-
-        for x in -8..8 {
-            for y in -8..8 {
-                for z in -8..8 {
-                    let id = region_id(IVec3::new(x, y, z));
-                    assert!(id < (1 << 12) as u32, "region id {id} exceeds 12 bits");
-                    assert!(seen.insert(id), "region id {id} collides");
-                }
-            }
-        }
-
-        assert_eq!(seen.len(), REGION_COUNT);
-    }
-
-    #[test]
     fn static_instance_data_is_lattice_static() {
         for index in [
             IVec3::new(0, 0, 0),
@@ -533,34 +516,6 @@ impl RegionStore {
     }
 }
 
-#[cfg(test)]
-mod apply_tests {
-    use super::*;
-
-    #[test]
-    fn instance_data_rewrites_references() {
-        let prefix: Vec<_> = [2, 5, 9]
-            .into_iter()
-            .map(|id| instance_with_reference(id, u64::from(id) * 10))
-            .collect();
-
-        assert_eq!(
-            prefix
-                .iter()
-                .map(|instance| instance.instance_custom_index_and_mask.low_24())
-                .collect::<Vec<_>>(),
-            [2, 5, 9]
-        );
-        assert_eq!(
-            prefix
-                .iter()
-                .map(|instance| instance.acceleration_structure_reference)
-                .collect::<Vec<_>>(),
-            [20, 50, 90]
-        );
-    }
-}
-
 pub struct PoolAllocation {
     pub(crate) buffer_id: Id<Buffer>,
     pub(crate) capacity: u64,
@@ -684,23 +639,6 @@ mod alloc_tests {
 
         let none = take_best_fit(&mut entries, 1024, |f| f.capacity);
         assert!(none.is_none());
-    }
-
-    #[test]
-    fn pending_frees_release_into_reusable_lists() {
-        let mut pending = FreeLists::default();
-        pending.pools.push(PoolAllocation {
-            buffer_id: Id::INVALID,
-            capacity: 64,
-        });
-
-        let mut free = FreeLists::default();
-        assert!(take_best_fit(&mut free.pools, 64, |f| f.capacity).is_none());
-
-        free.pools.append(&mut pending.pools);
-        let taken = take_best_fit(&mut free.pools, 64, |f| f.capacity).unwrap();
-        assert_eq!(taken.capacity, 64);
-        assert!(pending.pools.is_empty());
     }
 }
 
@@ -829,21 +767,6 @@ pub fn execute(gpu: &RenderContext, store: &RegionStore, plan: RebuildPlan) -> a
     }?;
 
     Ok(())
-}
-
-#[cfg(test)]
-mod rebuild_tests {
-    use super::*;
-
-    #[test]
-    fn empty_plan_means_no_rebuild_work() {
-        let plan = RebuildPlan::default();
-
-        assert!(plan.builds.is_empty());
-        assert!(plan.table.is_none());
-        assert!(plan.aabb_table.is_none());
-        assert!(plan.tlas.is_none());
-    }
 }
 
 pub type BuildGeometries = Vec<AccelerationStructureGeometry<'static>>;

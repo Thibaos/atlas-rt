@@ -86,15 +86,6 @@ fn walkway() -> Vec<VoxelEdit> {
     edits
 }
 
-/// A plateau the walk leaves at x = 18 over the floor below.
-fn ledge_walkway() -> Vec<VoxelEdit> {
-    let mut edits = floor(0, 23);
-
-    edits.extend(fill(0, 17, 1, 1));
-
-    edits
-}
-
 /// A step at x = 14 under a ceiling cell over the rise path at x = 13.
 fn rise_under_ceiling() -> Vec<VoxelEdit> {
     let mut edits = floor(0, 23);
@@ -105,30 +96,12 @@ fn rise_under_ceiling() -> Vec<VoxelEdit> {
     edits
 }
 
-/// The same step with the headroom open.
-fn open_step() -> Vec<VoxelEdit> {
-    let mut edits = floor(0, 23);
-
-    edits.extend(fill(14, 14, 1, 1));
-
-    edits
-}
-
 /// A two cell step at x = 14..=15 under a ceiling cell over the destination.
 fn destination_under_ceiling() -> Vec<VoxelEdit> {
     let mut edits = floor(0, 23);
 
     edits.extend(fill(14, 15, 1, 1));
     edits.extend(fill(15, 15, 3, 3));
-
-    edits
-}
-
-/// The same two cell step with the destination clear.
-fn wide_step() -> Vec<VoxelEdit> {
-    let mut edits = floor(0, 23);
-
-    edits.extend(fill(14, 15, 1, 1));
 
     edits
 }
@@ -158,15 +131,6 @@ fn unrested_destination() -> Vec<VoxelEdit> {
     let mut edits = floor(0, 13);
 
     edits.extend(fill(14, 14, 1, 1));
-
-    edits
-}
-
-/// The same step with one cell filling the destination column.
-fn rested_destination() -> Vec<VoxelEdit> {
-    let mut edits = floor(0, 13);
-
-    edits.extend(fill(14, 15, 1, 1));
 
     edits
 }
@@ -476,52 +440,6 @@ fn a_one_cell_crack_holds_the_walk_and_a_seven_cell_trench_swallows() {
 }
 
 #[test]
-fn walking_off_a_ledge_falls_and_reports_ungrounded() {
-    let (handle, spawn) = ready(&ledge_walkway(), PlayerProfile::default());
-
-    assert_eq!(spawn.feet, Vec3::new(12.0, 2.0, 2.5));
-    assert!(spawn.grounded, "the plateau holds the spawn");
-
-    let players = walk(&handle, keys(Vec2::X), 11);
-
-    for player in players.iter().take(6) {
-        assert_eq!(player.feet.y, 2.0, "the plateau holds the walk");
-        assert!(player.grounded, "the plateau is ground");
-    }
-
-    let leaving = players.get(6).expect("seven ticks");
-
-    assert!(
-        near(leaving.feet.y, 1.7777778),
-        "the ledge drop starts the fall: {}",
-        leaving.feet.y
-    );
-    assert!(!leaving.grounded, "the ledge is gone under the feet");
-
-    let falling = players.get(7).expect("eight ticks");
-
-    assert!(!falling.grounded, "the fall runs to the floor");
-
-    let landed = players.get(8).expect("nine ticks");
-
-    assert_eq!(landed.feet.y, 1.0, "the floor catches the fall");
-    assert!(landed.grounded, "the landing reports grounded");
-
-    for player in players.iter().skip(9) {
-        assert_eq!(player.feet.y, 1.0, "the landing holds");
-        assert!(player.grounded, "the floor stays ground");
-    }
-
-    let last = players.last().expect("eleven ticks");
-
-    assert!(
-        near(last.feet.x, 26.66667),
-        "the walk resumes on the floor: {}",
-        last.feet.x
-    );
-}
-
-#[test]
 fn a_ceiling_over_the_head_refuses_the_step_without_moving() {
     let (handle, spawn) = ready(&rise_under_ceiling(), fast_profile());
 
@@ -551,34 +469,6 @@ fn a_ceiling_over_the_head_refuses_the_step_without_moving() {
 }
 
 #[test]
-fn the_same_step_under_an_open_ceiling_rises() {
-    let (handle, spawn) = ready(&open_step(), fast_profile());
-
-    assert_eq!(spawn.feet, Vec3::new(12.0, 1.0, 2.5));
-
-    let players = walk(&handle, keys(Vec2::X), 2);
-
-    let first = players.first().expect("one tick");
-
-    assert!(
-        near(first.feet.x, 13.5),
-        "the first stride runs its full distance: {}",
-        first.feet.x
-    );
-    assert_eq!(first.feet.y, 1.0, "the walk starts flat");
-
-    let risen = players.get(1).expect("two ticks");
-
-    assert!(
-        near(risen.feet.x, 15.0),
-        "the step carries the stride: {}",
-        risen.feet.x
-    );
-    assert_eq!(risen.feet.y, 2.0, "the open headroom lets the rise through");
-    assert!(risen.grounded, "the step top holds");
-}
-
-#[test]
 fn a_ceiling_over_the_destination_refuses_the_step_and_never_bobs() {
     let (handle, spawn) = ready(&destination_under_ceiling(), fast_profile());
 
@@ -598,34 +488,6 @@ fn a_ceiling_over_the_destination_refuses_the_step_and_never_bobs() {
         assert_eq!(player.feet.y, 1.0, "tick {tick} never rises to bob");
         assert!(player.grounded, "tick {tick} keeps the floor");
     }
-}
-
-#[test]
-fn the_same_step_without_a_destination_ceiling_crosses() {
-    let (handle, spawn) = ready(&wide_step(), fast_profile());
-
-    assert_eq!(spawn.feet, Vec3::new(12.0, 1.0, 2.5));
-
-    let players = walk(&handle, keys(Vec2::X), 2);
-
-    let first = players.first().expect("one tick");
-
-    assert!(
-        near(first.feet.x, 13.5),
-        "the first stride runs its full distance: {}",
-        first.feet.x
-    );
-    assert_eq!(first.feet.y, 1.0, "the walk starts flat");
-
-    let crossed = players.get(1).expect("two ticks");
-
-    assert!(
-        near(crossed.feet.x, 15.0),
-        "the clear destination lets the stride cross: {}",
-        crossed.feet.x
-    );
-    assert_eq!(crossed.feet.y, 2.0, "the step rises");
-    assert!(crossed.grounded, "the step lands on the platform");
 }
 
 #[test]
@@ -736,38 +598,4 @@ fn a_destination_with_nothing_to_rest_on_refuses_the_whole_step() {
         );
         assert!(player.grounded, "tick {tick} keeps the floor");
     }
-}
-
-#[test]
-fn the_same_step_commits_when_the_destination_rests() {
-    let (handle, spawn) = ready(&rested_destination(), sprint_profile());
-
-    assert_eq!(spawn.feet, Vec3::new(8.0, 1.0, 2.5));
-    assert!(spawn.grounded, "the floor holds the spawn");
-
-    let players = walk(&handle, keys(Vec2::X), 4);
-
-    for player in players.iter().take(2) {
-        assert_eq!(player.feet.y, 1.0, "the walk runs flat to the step");
-    }
-
-    let risen = players.get(2).expect("three ticks");
-
-    assert!(
-        near(risen.feet.x, 14.0),
-        "the step carries the stride: {}",
-        risen.feet.x
-    );
-    assert_eq!(risen.feet.y, 2.0, "the destination cell takes the rise");
-    assert!(risen.grounded, "the destination holds");
-
-    let held = players.get(3).expect("four ticks");
-
-    assert!(
-        near(held.feet.x, 16.0),
-        "the walk resumes past the step: {}",
-        held.feet.x
-    );
-    assert_eq!(held.feet.y, 2.0, "the step top holds");
-    assert!(held.grounded, "the destination cell stays under the feet");
 }

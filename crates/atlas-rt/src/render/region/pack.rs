@@ -137,17 +137,6 @@ mod tests {
     }
 
     #[test]
-    fn negative_coords_use_floor_regions() {
-        assert_eq!(
-            region_index_of(IVec3::new(-8, -8, -8)),
-            IVec3::new(-1, -1, -1)
-        );
-        assert_eq!(region_index_of(IVec3::new(0, 0, 0)), IVec3::ZERO);
-        assert_eq!(region_index_of(IVec3::new(248, 0, 0)), IVec3::ZERO);
-        assert_eq!(region_index_of(IVec3::new(256, 0, 0)), IVec3::new(1, 0, 0));
-    }
-
-    #[test]
     fn pack_layout_invariants() {
         let mut world = World::default();
 

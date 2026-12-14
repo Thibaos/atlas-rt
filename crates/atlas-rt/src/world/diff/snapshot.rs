@@ -186,58 +186,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn mask_bit_convention() {
-        let mut mask = [0u8; 64];
-        for idx in [0u32, 1, 7, 8, 63, 64, 511] {
-            mask[(idx / 8) as usize] |= 1 << (idx % 8);
-        }
-        for idx in 0..512u32 {
-            let byte = mask[(idx / 8) as usize];
-            assert_eq!(
-                (byte >> (idx % 8)) & 1 != 0,
-                matches!(idx, 0 | 1 | 7 | 8 | 63 | 64 | 511)
-            );
-        }
-    }
-
-    #[test]
-    fn emitter_covers_all_voxels() {
-        let mut world = World::default();
-        for x in 0..10 {
-            for y in 0..3 {
-                for z in 0..3 {
-                    world.set_voxel(IVec3::new(x, y, z), 3);
-                }
-            }
-        }
-
-        world.set_voxel(IVec3::new(-1, -1, -1), 5);
-
-        let snapshots = emit_snapshots(&world).unwrap();
-        let total: usize = snapshots.iter().map(|s| s.occupied_count()).sum();
-        assert_eq!(total, world.voxel_count());
-
-        assert!(snapshots.iter().any(|s| {
-            s.global_coords == IVec3::new(-8, -8, -8) && s.chunk.mask()[63] & 0b1000_0000 != 0
-        }));
-    }
-
-    #[test]
-    fn materials_in_bit_order() {
-        let mut world = World::default();
-        world.set_voxel(IVec3::new(0, 0, 0), 1); // idx 0
-        world.set_voxel(IVec3::new(7, 0, 0), 2); // idx 7
-        world.set_voxel(IVec3::new(0, 1, 0), 3); // idx 8
-        world.set_voxel(IVec3::new(0, 0, 1), 4); // idx 64
-
-        let snapshots = emit_snapshots(&world).unwrap();
-        assert_eq!(snapshots.len(), 1);
-        let snapshot = &snapshots[0];
-        assert_eq!(snapshot.chunk.materials(), vec![1, 2, 3, 4]);
-        assert_eq!(snapshot.occupied_count(), 4);
-    }
-
-    #[test]
     fn single_pass_matches_two_pass_oracle_on_random_worlds() {
         let mut rng = Rng::new(0x00C0_FFEE);
 

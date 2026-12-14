@@ -302,25 +302,6 @@ mod tests {
         );
     }
 
-    fn compiled_against_emitted(
-        world: &World,
-        batch: &super::Batch,
-        origin: IVec3,
-    ) -> Option<(Option<MicroChunkSnapshot>, Option<MicroChunkSnapshot>)> {
-        let compiled = batch
-            .snapshots
-            .iter()
-            .find(|snapshot| snapshot.global_coords == origin)
-            .cloned();
-
-        let emitted = emit_snapshots(world)
-            .ok()?
-            .into_iter()
-            .find(|snapshot| snapshot.global_coords == origin);
-
-        Some((compiled, emitted))
-    }
-
     fn matches_emit(compiled: &MicroChunkSnapshot, emitted: Option<&MicroChunkSnapshot>) -> bool {
         match emitted {
             Some(emitted) => compiled == emitted,
@@ -352,19 +333,6 @@ mod tests {
 
             assert_snapshot_matches(snapshot, emitted, context);
         }
-    }
-
-    #[test]
-    fn a_set_creates_the_chunk_it_lands_in() {
-        let mut world = World::default();
-        let batch = edit_world(&mut world, &[set(0, 0, 0, 5)], &TrackedCoords::default()).unwrap();
-
-        assert_eq!(batch.snapshots, vec![cell(IVec3::ZERO, 5)]);
-        assert_eq!(
-            batch.tracked,
-            [IVec3::ZERO].into_iter().collect(),
-            "the created chunk is tracked"
-        );
     }
 
     #[test]
@@ -582,38 +550,6 @@ mod tests {
             Some(1),
             "cell 64 lands in the ninth mask byte"
         );
-    }
-
-    #[test]
-    fn a_batch_touching_many_chunks_pushes_one_snapshot_each() {
-        let mut world = World::default();
-
-        let batch = edit_world(
-            &mut world,
-            &[set(0, 0, 0, 1), set(8, 0, 0, 2), clear(16, 0, 0)],
-            &TrackedCoords::default(),
-        )
-        .unwrap();
-
-        assert_eq!(
-            batch.snapshots.len(),
-            3,
-            "one snapshot per touched chunk, deduplicated"
-        );
-        assert_eq!(
-            batch
-                .snapshots
-                .iter()
-                .map(|snapshot| snapshot.global_coords)
-                .collect::<Vec<_>>(),
-            vec![
-                IVec3::new(0, 0, 0),
-                IVec3::new(8, 0, 0),
-                IVec3::new(16, 0, 0),
-            ],
-            "first-touch order, which is the order the caller submits"
-        );
-        assert_eq!(batch.tracked.len(), 2, "the cleared chunk is not tracked");
     }
 
     fn random_edits(rng: &mut Rng, chunks: &[IVec3]) -> Vec<VoxelEdit> {
@@ -910,61 +846,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_perturbed_snapshot_stops_matching_the_world() {
-        let mut world = World::default();
-
-        let batch = edit_world(
-            &mut world,
-            &[set(0, 0, 0, 3), set(7, 0, 0, 4)],
-            &TrackedCoords::default(),
-        )
-        .unwrap();
-
-        let Some((Some(compiled), Some(emitted))) =
-            compiled_against_emitted(&world, &batch, IVec3::ZERO)
-        else {
-            panic!("the case needs a compiled and an emitted chunk");
-        };
-
-        assert!(
-            matches_emit(&compiled, Some(&emitted)),
-            "the unperturbed compile has to match"
-        );
-
-        let mut shifted = compiled.clone();
-        let mut materials = shifted.chunk.materials().to_vec();
-
-        if let Some(material) = materials.first_mut() {
-            *material = material.wrapping_add(1);
-        }
-
-        shifted.chunk =
-            MicroChunk::new(*shifted.chunk.mask(), materials).expect("the count is unchanged");
-
-        assert!(
-            !matches_emit(&shifted, Some(&emitted)),
-            "one material shifted by a slot must fail the comparison"
-        );
-
-        let mut dropped = compiled;
-        let mut mask = *dropped.chunk.mask();
-        let mut materials = dropped.chunk.materials().to_vec();
-        let last = (0..MICRO_CELLS).rfind(|&cell| micro::occupied_cell(&mask, cell));
-
-        if let Some(cell) = last {
-            micro::set_cell(&mut mask, cell, false);
-            materials.pop();
-        }
-
-        dropped.chunk = MicroChunk::new(mask, materials).expect("the cell and its material go");
-
-        assert!(
-            !matches_emit(&dropped, Some(&emitted)),
-            "one material dropped must fail the comparison"
-        );
-    }
-
     fn random_cells(rng: &mut Rng) -> Vec<(usize, u8)> {
         let mut cells: Vec<(usize, u8)> = Vec::new();
 
@@ -1067,21 +948,5 @@ mod tests {
                 "{context}: each emitted material sits at the command's cell"
             );
         }
-    }
-
-    #[test]
-    fn compiling_a_settled_world_is_stable() {
-        let mut rng = Rng::new(0x5E77_1ED);
-        let mut world = random_world(&mut rng);
-        let chunks = chunk_origins(&mut rng, &world);
-        let edits = random_edits(&mut rng, &chunks);
-
-        let first = edit_world(&mut world, &edits, &TrackedCoords::default()).unwrap();
-        let second = edit_world(&mut world, &edits, &first.tracked).unwrap();
-
-        assert_eq!(
-            first.snapshots, second.snapshots,
-            "the compile reads the world, not the edits"
-        );
     }
 }

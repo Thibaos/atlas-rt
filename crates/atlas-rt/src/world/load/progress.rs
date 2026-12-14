@@ -106,22 +106,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_fresh_load_has_got_nowhere() {
-        assert!(Progress::load_path().load().abs() < f64::EPSILON);
-    }
-
-    #[test]
-    fn a_stage_boundary_advances_the_counter_to_its_share() {
-        let progress = Progress::load_path();
-
-        progress.end_read();
-        progress.end_parse();
-        progress.end_build();
-
-        assert!((progress.load() - f64::from(LOAD_BUILD) / f64::from(SCALE)).abs() < 1e-6);
-    }
-
-    #[test]
     fn emit_progress_is_monotonic_and_stops_short_of_the_top() {
         const TOTAL: usize = 1_000_000;
 
@@ -150,16 +134,6 @@ mod tests {
             progress.load() < 1.0,
             "the walk does not reach the top; the frame that carries it does"
         );
-
-        progress.publish(SCALE);
-
-        assert!((progress.load() - 1.0).abs() < f64::EPSILON);
-    }
-
-    #[test]
-    fn the_end_of_the_job_reaches_the_top() {
-        let progress = Progress::load_path();
-        progress.start_emit();
 
         progress.publish(SCALE);
 

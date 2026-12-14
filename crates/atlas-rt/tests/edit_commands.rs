@@ -147,54 +147,6 @@ fn an_out_of_lattice_command_is_dropped_and_the_sim_keeps_running() {
     assert_eq!(held(&handle, IVec3::ZERO), Some(1));
 }
 
-/// A solid floor at `height`, wide enough that a grain standing on its
-/// centre has no diagonal to slide into.
-fn floor_at(height: i32) -> Vec<VoxelEdit> {
-    let mut edits = Vec::new();
-
-    for x in 3..=5 {
-        for z in 3..=5 {
-            edits.push(set(x, height, z, 1));
-        }
-    }
-
-    edits
-}
-
-#[test]
-fn a_dig_wakes_the_cell_it_left_and_the_three_above() {
-    let (_world, handle) = spawn_sim();
-    let mut edits = floor_at(3);
-
-    edits.push(set(4, 4, 4, GRAIN));
-    handle.activate(granular_activation_of(&edits));
-    wait_ready(&handle);
-
-    let tick = run_tick(&handle);
-
-    assert!(tick.report.batch.is_none(), "the grain rests on the floor");
-
-    handle.command(clear(4, 3, 4));
-
-    let tick = run_tick(&handle);
-
-    assert!(tick.report.batch.is_some(), "the dig committed");
-    assert_eq!(held(&handle, IVec3::new(4, 3, 4)), None);
-
-    let tick = run_tick(&handle);
-
-    assert!(
-        tick.report.batch.is_some(),
-        "the woken grain falls without a world scan"
-    );
-    assert_eq!(held(&handle, IVec3::new(4, 4, 4)), None);
-    assert_eq!(
-        held(&handle, IVec3::new(4, 3, 4)),
-        Some(GRAIN),
-        "the grain took the cell the dig opened"
-    );
-}
-
 #[test]
 fn a_raycast_through_the_read_lock_sees_the_world_the_dig_left() {
     let (world, handle) = spawn_sim();

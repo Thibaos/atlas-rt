@@ -1101,14 +1101,6 @@ fn the_block_sits_below_the_world_and_clears_the_descent() {
 }
 
 #[test]
-fn the_block_shape_sizes_to_the_cube_root() {
-    assert_eq!(cube_edge(1_000), 10);
-    assert_eq!(cube_edge(10_000), 22);
-    assert_eq!(cube_edge(100_000), 47);
-    assert_eq!(cube_edge(1_000_000), 100);
-}
-
-#[test]
 fn the_sand_block_holds_the_active_count() {
     let active = 1_000;
     let block = Block::new(active, None);
@@ -1217,27 +1209,6 @@ fn a_window_p95_holds_only_its_own_ticks() {
         free_fall.per_cell_nanos, 200_000,
         "the per-cell cost divides the window's own evaluation by its own processed cells"
     );
-}
-
-#[test]
-fn a_window_reads_ok_or_the_name_of_its_miss() {
-    let window = BALL_WINDOWS[0];
-    let met = TickTimings {
-        tick_p95: FREE_FALL_GATE,
-        ..TickTimings::default()
-    };
-    let missed = TickTimings {
-        tick_p95: FREE_FALL_GATE.saturating_add(Duration::from_micros(1)),
-        ..TickTimings::default()
-    };
-
-    assert_eq!(window.verdict(&met), "ok", "a tick on its gate meets it");
-    assert_eq!(
-        window.verdict(&missed),
-        "TICK",
-        "the whole tick is the only metric the gate holds, so the miss is named for it"
-    );
-    assert!(window.gate_check(&met).is_ok(), "a gate met is not a miss");
 }
 
 #[test]

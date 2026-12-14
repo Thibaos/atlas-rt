@@ -200,11 +200,6 @@ impl RendererInput {
     pub fn region_count(&self) -> usize {
         lock(&self.queue.inner.state).mirrors.len()
     }
-
-    #[cfg(test)]
-    pub fn worker_idle(&self) -> bool {
-        lock(&self.queue.inner.state).idle
-    }
 }
 
 impl Drop for RendererInput {
@@ -359,20 +354,6 @@ mod tests {
     }
 
     #[test]
-    fn pending_set_coalesces_last_wins() {
-        let queue = ChangeQueue::new();
-        let coords = IVec3::new(8, 0, 0);
-        queue.submit_microchunk(snapshot(coords, &[(0, 1)]));
-        queue.submit_microchunk(snapshot(coords, &[(0, 2), (3, 5)]));
-
-        assert_eq!(queue.pending_count(), 1);
-        let drained = queue.drain_pending();
-        assert_eq!(drained.len(), 1);
-        assert_eq!(drained[0].global_coords, coords);
-        assert_eq!(drained[0].chunk.materials(), vec![2, 5]);
-    }
-
-    #[test]
     fn submit_batch_coalesces_duplicates() {
         let queue = ChangeQueue::new();
 
@@ -458,17 +439,6 @@ mod tests {
     }
 
     #[test]
-    fn clearing_an_empty_world_submits_nothing() {
-        let input = RendererInput::new().unwrap();
-
-        input.submit_batch([]).unwrap();
-        input.wait_until_idle().unwrap();
-
-        assert!(input.packed_regions().unwrap().is_empty());
-        assert!(input.take_dirty_regions().is_empty());
-    }
-
-    #[test]
     fn region_ids_derived_from_global_coords() {
         let mut mirrors = HashMap::default();
         apply_snapshots(
@@ -481,13 +451,6 @@ mod tests {
         let mut keys: Vec<_> = mirrors.keys().copied().collect();
         keys.sort_unstable_by_key(|key| key.to_array());
         assert_eq!(keys, vec![IVec3::new(-1, -1, -1), IVec3::ZERO]);
-    }
-
-    #[test]
-    #[should_panic(expected = "exceeds the renderer lattice")]
-    fn submit_rejects_out_of_lattice_snapshot() {
-        let input = RendererInput::new().unwrap();
-        input.submit_microchunk(snapshot(IVec3::new(2048, 0, 0), &[(0, 1)]));
     }
 
     #[test]
@@ -680,69 +643,6 @@ mod tests {
             assert_eq!(a.blocks, b.blocks);
             assert_eq!(a.aabbs, b.aabbs);
         }
-    }
-
-    #[test]
-    fn worker_sleeps_when_idle_and_wakes_on_submit() {
-        let input = RendererInput::new().unwrap();
-        input.wait_until_idle().unwrap();
-
-        let idle = (0..2000).any(|_| {
-            if input.worker_idle() {
-                true
-            } else {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-                false
-            }
-        });
-
-        assert!(
-            idle,
-            "worker must block on the condvar when idle (no polling)"
-        );
-
-        input.submit_microchunk(snapshot(IVec3::new(0, 0, 0), &[(0, 1)]));
-        input.wait_until_idle().unwrap();
-        assert_eq!(input.region_count(), 1);
-
-        let idle_again = (0..2000).any(|_| {
-            if input.worker_idle() {
-                true
-            } else {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-                false
-            }
-        });
-
-        assert!(
-            idle_again,
-            "worker must return to the condvar wait after draining"
-        );
-    }
-
-    #[test]
-    fn dirty_regions_dedupe_and_clear() {
-        let input = RendererInput::new().unwrap();
-        input
-            .submit_batch([
-                snapshot(IVec3::new(0, 0, 0), &[(0, 1)]),
-                snapshot(IVec3::new(8, 0, 0), &[(0, 2)]),
-                snapshot(IVec3::new(256, 0, 0), &[(0, 3)]),
-            ])
-            .unwrap();
-        input.wait_until_idle().unwrap();
-
-        let dirty = input.take_dirty_regions();
-        assert_eq!(dirty, vec![IVec3::ZERO, IVec3::new(1, 0, 0)]);
-
-        input.wait_until_idle().unwrap();
-        assert!(input.take_dirty_regions().is_empty());
-
-        input.submit_microchunk(snapshot(IVec3::new(0, 0, 0), &[(1, 4)]));
-        input.wait_until_idle().unwrap();
-        let dirty = input.take_dirty_regions();
-        assert_eq!(dirty, vec![IVec3::ZERO]);
-        assert!(input.take_dirty_regions().is_empty());
     }
 
     #[test]

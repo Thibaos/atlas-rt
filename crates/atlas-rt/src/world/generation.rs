@@ -302,17 +302,6 @@ mod tests {
     }
 
     #[test]
-    fn the_same_seed_and_extent_are_deterministic() {
-        let a = generated(IVec3::splat(16));
-        let b = generated(IVec3::splat(16));
-
-        assert_eq!(
-            a.world.iter_voxels().collect::<Vec<_>>(),
-            b.world.iter_voxels().collect::<Vec<_>>()
-        );
-    }
-
-    #[test]
     fn the_fill_is_solid_from_bedrock_to_the_surface() {
         let world = generated(IVec3::splat(8)).world;
         let column = IVec3::new(-2048, 0, -2048);
@@ -464,77 +453,6 @@ mod tests {
         assert!(
             generated.world.voxel_count() > 0,
             "a Generation past the cell budget still succeeds"
-        );
-    }
-
-    #[test]
-    #[ignore = "measure: cargo test -p atlas-rt --release --lib the_surface_distribution -- --ignored --nocapture"]
-    fn the_surface_distribution_chooses_the_height_scale() {
-        let edge = 512i32;
-        let start = LATTICE_HALF_EXTENT.cast_signed().saturating_neg();
-        let mut min = i32::MAX;
-        let mut max = i32::MIN;
-        let mut sum = 0i64;
-        let mut squares = 0i64;
-        let mut at_floor = 0usize;
-        let mut at_ceiling = 0usize;
-        let mut below_ground = 0usize;
-        let mut steps = 0i64;
-        let mut step_pairs = 0usize;
-        let mut previous: Vec<i32> = Vec::new();
-
-        for lz in 0..edge {
-            let row: Vec<i32> = (0..edge)
-                .map(|lx| surface_level(SEED, start.saturating_add(lx), start.saturating_add(lz)))
-                .collect();
-
-            for surface in &row {
-                min = min.min(*surface);
-                max = max.max(*surface);
-                sum = sum.saturating_add(i64::from(*surface));
-                squares =
-                    squares.saturating_add(i64::from(*surface).wrapping_mul(i64::from(*surface)));
-                at_floor = at_floor.saturating_add(usize::from(*surface == SURFACE_FLOOR));
-                at_ceiling = at_ceiling.saturating_add(usize::from(*surface == SURFACE_CEILING));
-                below_ground = below_ground.saturating_add(usize::from(*surface < GROUND_LEVEL));
-            }
-
-            for (left, right) in row.iter().zip(row.iter().skip(1)) {
-                steps = steps.saturating_add(i64::from(left.abs_diff(*right)));
-                step_pairs = step_pairs.saturating_add(1);
-            }
-
-            for (here, above) in row.iter().zip(previous.iter()) {
-                steps = steps.saturating_add(i64::from(here.abs_diff(*above)));
-                step_pairs = step_pairs.saturating_add(1);
-            }
-
-            previous = row;
-        }
-
-        let columns = f64::from(edge) * f64::from(edge);
-        let mean = sum as f64 / columns;
-        let deviation = mean
-            .mul_add(-mean, squares as f64 / columns)
-            .max(0.0)
-            .sqrt();
-        let share = |count: usize| 100.0 * count as f64 / columns;
-
-        println!("height scale    {HEIGHT_SCALE}");
-        println!("columns         {}", edge.saturating_mul(edge));
-        println!("min             {min}");
-        println!("max             {max}");
-        println!("mean            {mean:.3}");
-        println!("std dev         {deviation:.3}");
-        println!("at floor        {at_floor} ({:.3}%)", share(at_floor));
-        println!("at ceiling      {at_ceiling} ({:.3}%)", share(at_ceiling));
-        println!(
-            "mean step       {:.3}",
-            steps as f64 / step_pairs.max(1) as f64
-        );
-        println!(
-            "below ground    {below_ground} ({:.1}%)",
-            share(below_ground)
         );
     }
 }

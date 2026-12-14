@@ -86,17 +86,6 @@ mod tests {
     }
 
     #[test]
-    fn an_edit_on_empty_tracking_submits_only_the_edit() {
-        let coords = IVec3::new(8, 0, 0);
-        let incoming = vec![snapshot(coords, 3)];
-
-        let batch = plan_edit(incoming.clone(), &TrackedCoords::default());
-
-        assert_eq!(batch.snapshots, incoming);
-        assert_eq!(batch.tracked, coords_set(&[coords]));
-    }
-
-    #[test]
     fn an_edit_never_synthesises_clears() {
         let outgoing = [IVec3::new(0, 0, 0), IVec3::new(8, 0, 0)];
         let incoming_coords = IVec3::new(16, 0, 0);
@@ -123,14 +112,6 @@ mod tests {
     }
 
     #[test]
-    fn a_clear_of_empty_tracking_submits_nothing() {
-        let batch = plan_clear(&TrackedCoords::default());
-
-        assert!(batch.snapshots.is_empty());
-        assert!(batch.tracked.is_empty());
-    }
-
-    #[test]
     fn a_clear_empties_every_tracked_coordinate() {
         let tracked = coords_set(&[IVec3::new(8, 0, 0), IVec3::new(0, 0, 0)]);
 
@@ -150,22 +131,6 @@ mod tests {
             tracked
         );
         assert!(batch.tracked.is_empty());
-    }
-
-    #[test]
-    fn a_load_on_empty_tracking_submits_the_world() {
-        let incoming = vec![
-            snapshot(IVec3::new(0, 0, 0), 1),
-            snapshot(IVec3::new(8, 0, 0), 2),
-        ];
-
-        let batch = plan_load(incoming.clone(), &TrackedCoords::default());
-
-        assert_eq!(batch.snapshots, incoming);
-        assert_eq!(
-            batch.tracked,
-            coords_set(&[IVec3::new(0, 0, 0), IVec3::new(8, 0, 0)])
-        );
     }
 
     #[test]

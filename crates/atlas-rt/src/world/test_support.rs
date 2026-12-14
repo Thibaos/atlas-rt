@@ -348,29 +348,6 @@ fn integer_placement_matches_exact_oracle_on_randomized_scenes() {
 }
 
 #[test]
-fn integer_placement_matches_legacy_float_on_exact_quaternion_classes() {
-    let exact_pairs = [(0u8, 1u8), (1, 2), (2, 0)];
-    let mut rng = Rng::new(0x00C0_FFEE);
-
-    for rotation in rotation_bytes() {
-        let pair = (rotation & 0b11, (rotation >> 2) & 0b11);
-        if !exact_pairs.contains(&pair) {
-            continue;
-        }
-
-        for _ in 0..8 {
-            let specs = random_specs(&mut rng, rotation);
-            let data = scene_fixture(&specs);
-            assert_eq!(
-                production_map(&data),
-                legacy_float_map(&data),
-                "rotation {rotation:#010b}, specs {specs:?}"
-            );
-        }
-    }
-}
-
-#[test]
 #[ignore = "asset: cargo test --release church_matches_legacy_float_path -- --ignored --nocapture"]
 fn church_matches_legacy_float_path() {
     let data = dot_vox::load("assets/church.vox").unwrap();

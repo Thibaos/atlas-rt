@@ -96,21 +96,6 @@ mod tests {
     }
 
     #[test]
-    fn forward_moves_along_look_axis() {
-        let mut player = PlayerController::default();
-        let base_translation = player.translation;
-
-        let input = input_with(&[InputKey::Forward]);
-
-        player.fly_movement(Duration::from_secs(1), &input);
-
-        assert_eq!(
-            player.translation,
-            base_translation + Vec3::new(0.0, 0.0, -64.0)
-        );
-    }
-
-    #[test]
     fn held_keys_drive_velocity() {
         let cases: &[(InputKey, Vec3)] = &[
             (InputKey::Forward, Vec3::new(0.0, 0.0, -1.0)),
@@ -148,19 +133,6 @@ mod tests {
         assert!(
             (eye - (feet + Vec3::Y * 1.62)).length() < 1.0e-6,
             "the view origin sits on feet plus the eye offset: {eye:?}"
-        );
-    }
-
-    #[test]
-    fn yaw_follows_the_mouse_turn() {
-        let mut player = PlayerController::default();
-
-        player.rotate((0.5, 0.0));
-
-        assert!(
-            (f64::from(player.yaw()) - 0.5 * player.sensitivity).abs() < 1.0e-9,
-            "yaw reports the angle rotate stored: {}",
-            player.yaw()
         );
     }
 

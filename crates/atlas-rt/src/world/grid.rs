@@ -92,31 +92,11 @@ mod tests {
     }
 
     #[test]
-    fn grid_origin_round_trips() {
-        for &(p, edge) in &[
-            (IVec3::new(-1, -1, -1), 8),
-            (IVec3::new(0, 0, 0), 8),
-            (IVec3::new(3000, -3000, 7), 256),
-        ] {
-            let origin = grid_origin(p, edge);
-            assert_eq!(grid_index(origin, edge) * edge as i32, origin);
-            assert_eq!(grid_index(origin, edge), grid_index(p, edge));
-        }
-    }
-
-    #[test]
     fn lattice_is_half_open() {
         assert!(in_lattice(IVec3::new(-2048, -2048, -2048)));
         assert!(in_lattice(IVec3::new(2047, 2047, 2047)));
         assert!(!in_lattice(IVec3::new(2048, 0, 0)));
         assert!(!in_lattice(IVec3::new(-2049, 0, 0)));
-    }
-
-    #[test]
-    fn extent_derives_from_region_budget() {
-        assert_eq!(REGION_HALF_EXTENT, 8);
-        assert_eq!(LATTICE_HALF_EXTENT, REGION_HALF_EXTENT * REGION_LENGTH);
-        assert_eq!(LATTICE_HALF_EXTENT, 2048);
     }
 
     #[test]

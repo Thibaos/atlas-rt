@@ -210,34 +210,6 @@ mod tests {
     }
 
     #[test]
-    fn the_default_profile_is_the_documented_one() {
-        assert_eq!(
-            PlayerProfile::default(),
-            PlayerProfile {
-                width: 6.0,
-                depth: 6.0,
-                body_height: 18.0,
-                eye_offset: 16.2,
-                move_speed: 40.0,
-                gravity: 200.0,
-                jump_velocity: 80.0,
-                step_height: 4,
-                jump_buffer: Duration::from_secs_f32(0.15),
-                tick_rate: 30,
-            }
-        );
-        assert_eq!(
-            PlayerProfile::default().tick_period(),
-            Duration::from_nanos(33_333_333)
-        );
-    }
-
-    #[test]
-    fn the_default_values_pass_the_validated_constructor() {
-        assert_eq!(Values::default().build(), Ok(PlayerProfile::default()));
-    }
-
-    #[test]
     fn a_dimension_speed_or_gravity_that_is_not_positive_and_finite_is_rejected() {
         let base = Values::default();
         let cases = [

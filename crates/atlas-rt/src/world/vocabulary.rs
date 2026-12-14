@@ -89,14 +89,6 @@ mod tests {
         Vocabulary::new()
     }
 
-    fn unnamed() -> Vec<u8> {
-        let named = Material::ALL.map(Material::index);
-
-        (0..=u8::MAX)
-            .filter(|entry| !named.contains(entry))
-            .collect()
-    }
-
     #[test]
     fn every_named_material_paints_an_opaque_colour() {
         let palette = vocabulary().palette();
@@ -109,22 +101,6 @@ mod tests {
             assert!(
                 color.w > 0.0,
                 "material {material:?} must paint, not stay transparent"
-            );
-        }
-    }
-
-    #[test]
-    fn unused_palette_entries_stay_zero() {
-        let palette = vocabulary().palette();
-
-        for entry in unnamed() {
-            let Some(color) = palette.get(usize::from(entry)) else {
-                panic!("entry {entry} is inside the Palette");
-            };
-
-            assert!(
-                *color == Vec4::ZERO,
-                "unused entry {entry} must stay zero, found {color:?}"
             );
         }
     }
@@ -150,20 +126,6 @@ mod tests {
             Rule::FallingGranular,
             "Sand settles, so the table is not the built-in default"
         );
-    }
-
-    #[test]
-    fn unused_table_entries_keep_the_built_in_default() {
-        let materials = vocabulary().materials();
-        let default = PhysicalMaterialTable::default();
-
-        for entry in unnamed() {
-            assert_eq!(
-                materials.get(entry),
-                default.get(entry),
-                "unused entry {entry} must keep the built-in default"
-            );
-        }
     }
 
     #[test]

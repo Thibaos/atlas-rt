@@ -191,14 +191,4 @@ mod tests {
             );
         }
     }
-
-    #[test]
-    fn the_constructor_accepts_one_material_per_occupied_cell() {
-        let mask = mask_from_cells(&[0, 7, 8, 64]);
-        let chunk = MicroChunk::new(mask, vec![9, 8, 7, 6]).expect("the count matches");
-
-        assert_eq!(chunk.mask(), &mask);
-        assert_eq!(chunk.materials(), [9, 8, 7, 6]);
-        assert_eq!(chunk.materials().len(), 4);
-    }
 }

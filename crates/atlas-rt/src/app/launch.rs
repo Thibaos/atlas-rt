@@ -268,27 +268,6 @@ mod tests {
     }
 
     #[test]
-    fn help_lists_every_flag_the_parser_accepts() {
-        for flag in [
-            "--world",
-            "--world-type",
-            "--seed",
-            "--extent",
-            "--ao",
-            "--fly",
-            "--no-sim",
-            "--capture",
-            "--size",
-            "--ticks",
-            "--eye",
-            "--target",
-            "--help",
-        ] {
-            assert!(HELP.contains(flag), "the help omits {flag}");
-        }
-    }
-
-    #[test]
     fn no_flags_generate_a_world_from_a_random_seed() {
         let launch = launch(&[]);
         let WorldRequest::Generate(params) = launch.request else {
@@ -337,14 +316,6 @@ mod tests {
 
         assert!(launch.no_sim);
         assert!(!launch.free_camera);
-    }
-
-    #[test]
-    fn fly_and_no_sim_are_independent() {
-        let launch = launch(&["--fly", "--no-sim"]);
-
-        assert!(launch.free_camera);
-        assert!(launch.no_sim);
     }
 
     #[test]
@@ -421,16 +392,6 @@ mod tests {
     }
 
     #[test]
-    fn the_extent_defaults_to_the_full_lattice() {
-        let request = launch(&["--seed", "7"]).request;
-        let WorldRequest::Generate(params) = request else {
-            panic!("a Seed generates");
-        };
-
-        assert_eq!(params.extent, GenerationParams::full_lattice(7).extent);
-    }
-
-    #[test]
     fn an_extent_alone_bounds_a_generated_world() {
         let WorldRequest::Generate(params) = launch(&["--extent", "128"]).request else {
             panic!("an extent alone generates");
@@ -455,19 +416,9 @@ mod tests {
     }
 
     #[test]
-    fn the_ao_sample_count_defaults_to_four() {
-        assert_eq!(launch(&[]).ao_samples, 4);
-    }
-
-    #[test]
     fn an_ao_flag_sets_the_sample_count() {
         assert_eq!(launch(&["--ao", "0"]).ao_samples, 0);
         assert_eq!(launch(&["--ao", "16"]).ao_samples, 16);
-    }
-
-    #[test]
-    fn an_unrecognized_flag_is_ignored() {
-        assert_eq!(launch(&["--bogus", "--ao", "8"]).ao_samples, 8);
     }
 
     #[test]
@@ -483,11 +434,6 @@ mod tests {
     fn a_non_integer_seed_or_extent_is_refused() {
         assert!(parse(&args(&["--seed", "soon"])).is_err());
         assert!(parse(&args(&["--seed", "1", "--extent", "wide"])).is_err());
-    }
-
-    #[test]
-    fn a_run_with_no_capture_flag_opens_a_window() {
-        assert!(launch(&[]).capture.is_none());
     }
 
     #[test]

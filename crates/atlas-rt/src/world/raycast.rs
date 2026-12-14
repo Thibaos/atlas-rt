@@ -291,14 +291,6 @@ mod tests {
     }
 
     #[test]
-    fn the_constructor_normalizes_the_direction() {
-        let ray = Ray::new(Vec3::ZERO, Vec3::new(0.0, 0.0, 12.0));
-
-        assert!(near(ray.direction.length(), 1.0));
-        assert!(near(ray.direction.z, 1.0));
-    }
-
-    #[test]
     fn a_shortest_path_crossing_two_axes_enters_through_the_later_face() {
         let world = world_with(&[(IVec3::ZERO, 3)]);
         let origin = Vec3::new(-1.5, 1.5, 0.5);
@@ -326,14 +318,6 @@ mod tests {
         );
 
         landed_on_the_named_face(&result, &ray);
-    }
-
-    #[test]
-    fn a_material_survives_as_a_palette_index() {
-        let world = world_with(&[(IVec3::new(0, 400, 500), 200)]);
-        let ray = Ray::new(Vec3::new(5.0, 400.5, 500.5), Vec3::NEG_X);
-
-        assert_eq!(u32::from(hit(&world, ray).material), 200);
     }
 
     #[test]

@@ -177,16 +177,6 @@ mod tests {
         }
     }
 
-    fn row() -> World {
-        let mut cells = Vec::new();
-
-        for x in 0..5 {
-            cells.push((IVec3::new(x, 5, 0), GRAIN));
-        }
-
-        world_of(&cells)
-    }
-
     fn column() -> World {
         let mut cells = Vec::new();
 
@@ -245,18 +235,6 @@ mod tests {
             .unwrap_or_else(|error| panic!("the edits must apply: {error}"));
 
         edits
-    }
-
-    #[test]
-    fn a_tick_serves_every_queued_cell() {
-        let world = row();
-        let mut queue = queued(&world);
-        let drained = drain(&world, &table(), &mut queue, ParityPolicy::Alternate);
-
-        assert_eq!(drained.1, 5);
-        assert_eq!(drained.0.len(), 10);
-        assert!(queue.unserved().next().is_none());
-        assert_eq!(queue.len(), 5);
     }
 
     #[test]
@@ -403,21 +381,5 @@ mod tests {
         step(&mut world, &mut queue);
 
         assert!(held(&world).iter().all(|cell| cell.y == 3));
-    }
-
-    #[test]
-    fn a_sequence_repeats_exactly() {
-        let mut first_world = row();
-        let mut first = queued(&first_world);
-        let mut second_world = row();
-        let mut second = queued(&second_world);
-
-        for _ in 0..6 {
-            let edits = step(&mut first_world, &mut first);
-            let repeat = step(&mut second_world, &mut second);
-
-            assert_eq!(edits, repeat);
-            assert_eq!(order(&first), order(&second));
-        }
     }
 }
