@@ -85,6 +85,7 @@ pub fn run(launch: &Launch, request: &CaptureRequest) -> anyhow::Result<()> {
                 resized: false,
                 render_mode: RenderMode::Voxel,
                 delta_time,
+                fps_overlay: None,
             },
             &WrapTimes::default(),
         )?;

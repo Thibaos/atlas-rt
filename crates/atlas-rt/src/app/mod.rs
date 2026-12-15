@@ -25,7 +25,10 @@ use winit::{
 use atlas_rt::{
     render::{
         context::RenderContext,
-        pipeline::{DEFAULT_FOV, FrameInput, FramePipeline, PROJ_FAR, PROJ_NEAR, task::RenderMode},
+        pipeline::{
+            DEFAULT_FOV, FpsOverlay, FrameInput, FramePipeline, PROJ_FAR, PROJ_NEAR,
+            task::RenderMode,
+        },
     },
     sim::PlayerProfile,
     world::{
@@ -49,12 +52,49 @@ struct WindowRenderer {
     pipeline: FramePipeline,
 }
 
+const FPS_WINDOW: Duration = Duration::from_millis(500);
+
+struct FpsMeter {
+    frames: u32,
+    since: Instant,
+    overlay: FpsOverlay,
+}
+
+impl FpsMeter {
+    fn new(now: Instant) -> Self {
+        Self {
+            frames: 0,
+            since: now,
+            overlay: FpsOverlay::from_fps(0),
+        }
+    }
+
+    fn frame(&mut self, now: Instant) -> FpsOverlay {
+        self.frames = self.frames.saturating_add(1);
+        let elapsed = now.saturating_duration_since(self.since);
+
+        if elapsed < FPS_WINDOW {
+            return self.overlay;
+        }
+
+        let fps = f64::from(self.frames) / elapsed.as_secs_f64();
+        let fps = fps.round().clamp(0.0, 9999.0) as u32;
+
+        self.overlay = FpsOverlay::from_fps(fps);
+        self.frames = 0;
+        self.since = now;
+
+        self.overlay
+    }
+}
+
 pub struct App {
     pub gpu: RenderContext,
 
     delta_time: Duration,
     frame_started: Instant,
     focused: bool,
+    fps_meter: FpsMeter,
 
     palette: [Vec4; 256],
     ao_samples: u32,
@@ -102,6 +142,7 @@ impl App {
             delta_time: Duration::ZERO,
             frame_started: Instant::now(),
             focused: false,
+            fps_meter: FpsMeter::new(Instant::now()),
 
             player_controller: PlayerController::default(),
             player_input: Input::default(),
@@ -251,6 +292,7 @@ impl App {
     fn redraw(&mut self) {
         self.delta_time = self.frame_started.elapsed();
         self.frame_started = Instant::now();
+        let fps_overlay = self.fps_meter.frame(self.frame_started);
 
         let resized = std::mem::take(&mut self.resize_pending);
 
@@ -279,6 +321,7 @@ impl App {
                 resized,
                 render_mode: RenderMode::Voxel,
                 delta_time: self.delta_time.as_secs_f32(),
+                fps_overlay: Some(fps_overlay),
             },
         ) {
             error!("{e:?}");
@@ -407,5 +450,28 @@ impl ApplicationHandler for App {
             self.player_input.mouse_motion.0 += delta.0;
             self.player_input.mouse_motion.1 += delta.1;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FPS_WINDOW, FpsMeter, FpsOverlay};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn the_meter_reports_frames_per_second_at_the_end_of_the_window() {
+        let start = Instant::now();
+        let mut meter = FpsMeter::new(start);
+        let mut overlay = FpsOverlay::from_fps(0);
+
+        for index in 1..=30 {
+            overlay = meter.frame(start + Duration::from_millis(index * 16));
+        }
+
+        assert_eq!(overlay, FpsOverlay::from_fps(0));
+
+        overlay = meter.frame(start + FPS_WINDOW);
+
+        assert_eq!(overlay, FpsOverlay::from_fps(62));
     }
 }

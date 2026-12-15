@@ -36,6 +36,11 @@ use crate::{
     world::{World, diff::snapshot::emit_snapshots},
 };
 
+mod overlay;
+
+pub use overlay::FpsOverlay;
+use overlay::FpsOverlayTask;
+
 pub const DEFAULT_FOV: f32 = std::f32::consts::FRAC_PI_2;
 pub const PROJ_NEAR: f32 = 0.01;
 pub const PROJ_FAR: f32 = 10000.0;
@@ -54,6 +59,22 @@ pub(crate) fn render_camera(view: Mat4, fov: f32, extent: [u32; 2]) -> productio
 pub(crate) enum PassTarget<'a> {
     Swapchain(Id<Swapchain>),
     Delivery(&'a [Id<Image>]),
+}
+
+pub(crate) fn target_image(
+    tcx: &TaskContext<'_>,
+    target: &RenderTarget,
+) -> Option<(StorageImageId, [u32; 3])> {
+    match target {
+        RenderTarget::Delivery { image, extent } => Some((*image, *extent)),
+        RenderTarget::Swapchain { id, storage } => {
+            let swapchain = tcx.swapchain(*id);
+            let image_index = usize::try_from(swapchain.current_image_index()?).ok()?;
+            let extent = swapchain.images().first()?.extent();
+
+            Some((*storage.get(image_index)?, extent))
+        }
+    }
 }
 
 pub(crate) fn bindless_storage_image(
@@ -121,7 +142,20 @@ impl RenderCore {
             }
         };
 
-        rt_node.build();
+        let rt_node = rt_node.build();
+
+        if let PassTarget::Swapchain(swapchain_id) = &target {
+            let task = FpsOverlayTask::new(gpu)?;
+            let mut overlay_node =
+                graph.create_task_node("FpsOverlay", QueueFamilyType::Graphics, task);
+            overlay_node.image_access(
+                swapchain_id.current_image_id(),
+                AccessTypes::COMPUTE_SHADER_STORAGE_WRITE,
+                ImageLayoutType::General,
+            );
+            let overlay_node = overlay_node.build();
+            graph.add_edge(rt_node, overlay_node)?;
+        }
 
         let task_graph = unsafe {
             graph.compile(&CompileInfo {
@@ -140,6 +174,7 @@ impl RenderCore {
                 target: initial_target,
                 delta_time: 0.0,
                 mode: RenderMode::default(),
+                fps_overlay: None,
             },
             store,
             input,
@@ -160,6 +195,7 @@ impl RenderCore {
         self.region.mode = frame.render_mode;
         self.region.delta_time = frame.delta_time;
         self.region.camera = render_camera(frame.view, frame.fov, extent);
+        self.region.fps_overlay = frame.fps_overlay;
 
         Ok((report, generation))
     }
@@ -172,6 +208,7 @@ pub struct FrameInput {
     pub resized: bool,
     pub render_mode: RenderMode,
     pub delta_time: f32,
+    pub fps_overlay: Option<FpsOverlay>,
 }
 
 pub struct FramePipeline {
@@ -406,6 +443,7 @@ pub struct RegionRenderContext {
     pub target: RenderTarget,
     pub delta_time: f32,
     pub mode: RenderMode,
+    pub fps_overlay: Option<FpsOverlay>,
 }
 
 pub struct RegionRenderTask {
@@ -507,17 +545,7 @@ impl Task for RegionRenderTask {
         tcx: &mut TaskContext<'_>,
         rcx: &Self::World,
     ) -> TaskResult {
-        let target = match &rcx.target {
-            RenderTarget::Delivery { image, extent } => Some((*image, *extent)),
-            RenderTarget::Swapchain { id, storage } => (|| {
-                let swapchain = tcx.swapchain(*id);
-                let image_index = swapchain.current_image_index()?;
-                let image_index = usize::try_from(image_index).ok()?;
-                let extent = swapchain.images().first()?.extent();
-                Some((*storage.get(image_index)?, extent))
-            })(),
-        };
-        let Some((image_id, extent)) = target else {
+        let Some((image_id, extent)) = target_image(tcx, &rcx.target) else {
             error!("render target has no drawable image");
 
             return Ok(());

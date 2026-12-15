@@ -16,6 +16,9 @@ the GDExtension and its Godot dependency.
 world flags generates terrain from a random Seed and logs that Seed, so a
 logged Seed repeats a World.
 
+The standalone window draws the current frame rate as `<n> fps` in the
+top-left corner, updated every 500 ms.
+
 Only the fixtures under `crates/atlas-rt/assets/test/` are tracked. The large
 worlds, such as `castle.vox` and `sponza.vox`, are per-checkout and absent
 from a fresh clone.
