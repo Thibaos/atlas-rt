@@ -59,3 +59,7 @@ paired without silently applying alpha to a remapped display slot.
   and Voxel-only rule continue to apply to effective alpha.
 - Full `IMAP` remapping, physical glass, refraction, attenuation, and material
   lighting remain out of scope.
+
+## Status
+
+accepted; current.

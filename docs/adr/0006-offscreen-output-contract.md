@@ -70,6 +70,10 @@ Composite pass was deleted from the engine: standalone carries no display
 encoding, and the color pipeline is the host's canvas shader rather than the
 extension's.
 
+Amended (simplification pass, 2026-12-14): the extension runs
+`EmbeddedPipeline::run_frame` synchronously on the main thread. No worker
+thread or CPU fallback remains.
+
 ## Considered Options
 
 - **Composite stays in atlas-rt; display-ready RGBA8 delivery.** Rejected:

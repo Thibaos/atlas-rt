@@ -320,10 +320,10 @@ it. Standalone has none (the swapchain plays the role).
 _Avoid_: shared image, handoff texture, export image
 
 **Delivery backend**:
-How a published Delivery image reaches the host in the embedded path:
-zero-copy, where the frame image's memory is exported and the host device
-maps it through a shadow image, or CPU delivery. Picked once per session
-by the Init probe; one set of Frame images serves both (ADR 0005).
+How a published Delivery image reaches the host in the embedded path: zero-copy,
+where the frame image's memory is exported and the host device maps it through a
+shadow image. Picked once per session by the Init probe. A failed probe leaves
+the view drawing no frame.
 _Avoid_: transport mode, delivery path
 
 **Init probe**:
@@ -334,18 +334,10 @@ creation all succeeding. Capability is the whole engine-build check;
 engine build identity is only a provenance log line.
 _Avoid_: handshake, capability check, startup probe
 
-**CPU delivery**:
-The fallback Delivery backend: the finished Delivery image is read back to
-a host-visible buffer and uploaded as an ImageTexture. Correct on any
-engine; about two 66 MB PCIe crossings per frame at 4K. Entered on a
-failed Init probe or a runtime failure at a frame boundary.
-_Avoid_: fallback mode, software rendering
-
 **Publish**:
 The extension marking a Delivery slot finished when `run_frame` returns: the
 frame's submission completed under the bounded fence wait, covering the exit
-transition (zero-copy) or the readback copy (CPU fallback). The main thread
-wraps only published slots.
+transition. The main thread wraps only published slots.
 _Avoid_: commit, flush, signal
 
 **Applied generation**:

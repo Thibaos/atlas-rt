@@ -12,8 +12,7 @@
         <godot-cloned>\bin\godot.windows.template_release.x86_64.exe --path .
 
 3. The init log line names the backend. When zero-copy misses the probe the
-   log records the reason and delivery degrades per ADR 0005. There is no
-   retry in v1.
+   log records the reason and the view draws no frame. There is no retry in v1.
 
 The engine build. The custom fork used for the runs behind the loading
 work is:
@@ -24,9 +23,9 @@ It reports `4.7.2.stable.custom_build` and carries the `VulkanHooksBridge`
 module, which is what the zero-copy probe needs. The stock binary at
 `C:\Users\Thiba\Desktop\Godot\stable\godot4.exe` does not have that module:
 the probe logs `init probe failed: VulkanHooksBridge singleton missing` and
-delivery is CPU. A failed probe is not fatal, since the probe picks the
-backend and not whether the view coordinates at all, but a run on the stock
-binary is not a run of the delivery path the fork exists for.
+the view draws no frame. A failed probe does not crash the view, since the
+probe picks the backend and not whether the view coordinates at all, but a
+run on the stock binary is not a run of the delivery path the fork exists for.
 
 Driving the example without a hand on the keyboard. Add a small `Node` to
 `main.tscn` and drive it from `_process`: find `atlas`, emit `pressed` on a
@@ -129,4 +128,3 @@ the same ACES fit and gamma the composite shader applies, less the shader's
 
 Two captures with the same flags write the same bytes, so a change to the
 renderer shows up as a pixel diff.
-

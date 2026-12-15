@@ -3,7 +3,7 @@
 The simplification pass cut production source from 14,712 to 7,340 physical
 lines and `if`/`match`/`else` keywords from 747 to 364 while keeping the
 acceptance suite and a headless capture green. It removed structures that no
-longer earned their keep.
+longer justified their code.
 
 `World` is one `BTreeMap<[i32; 3], MicroChunk>` keyed by Micro-chunk origin.
 The loader writes directly into it, with no `RegionStore`, packed Region index,

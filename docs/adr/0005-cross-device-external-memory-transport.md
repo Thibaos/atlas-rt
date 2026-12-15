@@ -23,6 +23,9 @@ accepted (godot-integration ticket 04, 2026-09-07). Same-device adoption is
 unbuilt, a watch item gated on the upstream spare-queue change; the CPU-copy
 path remains the fallback behind the same output interface.
 
+Amended (simplification pass, 2026-12-14): CPU delivery was removed. A failed
+init probe leaves the view drawing no frame. The zero-copy transport remains.
+
 ## Considered Options
 
 - **Same-device adoption: vulkano adopts Godot's VkDevice and owns spare

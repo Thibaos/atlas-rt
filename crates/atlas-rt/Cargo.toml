@@ -19,5 +19,8 @@ rustc-hash = "2"
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
+[dev-dependencies]
+syn = { version = "2", features = ["full", "visit"] }
+
 [lints]
 workspace = true

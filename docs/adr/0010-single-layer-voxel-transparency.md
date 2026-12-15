@@ -60,3 +60,7 @@ counts: one primary plus one shadow when occluded from the sun.
   trace; Hull and Normal modes unchanged (0 or 1 primary, no blend, no occlusion).
 - The dead `COARSE_SHADOW_SBT_INDEX` record, if ever wired, must adopt the
   skip-alpha intersection shader rather than the opaque default.
+
+## Status
+
+accepted; current.

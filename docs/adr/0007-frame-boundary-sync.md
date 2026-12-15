@@ -58,6 +58,9 @@ synchronously and stores the published slot for `frame_post_draw`; the ring,
 rewrite gate and bounded fence wait remain. See
 [0026](0026-one-world-map-and-per-cell-simulation.md).
 
+The CPU fallback described below was removed in the same pass. A failed init
+probe leaves the view drawing no frame.
+
 ## Considered Options
 
 - **Two-slot ring on timing alone** (ADR 0006 as written). Rejected: with
