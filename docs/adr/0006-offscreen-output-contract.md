@@ -74,6 +74,9 @@ Amended (simplification pass, 2026-12-14): the extension runs
 `EmbeddedPipeline::run_frame` synchronously on the main thread. No worker
 thread or CPU fallback remains.
 
+Amended by ADR 0027: the mode uniform passes Composite through for Plain as
+well as Voxel; Hull and Normal still bypass it.
+
 ## Considered Options
 
 - **Composite stays in atlas-rt; display-ready RGBA8 delivery.** Rejected:

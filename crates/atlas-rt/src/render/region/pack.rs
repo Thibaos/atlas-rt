@@ -284,6 +284,7 @@ mod contract {
         "MODE_VOXEL",
         "MODE_HULL",
         "MODE_NORMAL",
+        "MODE_PLAIN",
     ];
 
     fn define(name: &str) -> String {
@@ -325,6 +326,7 @@ mod contract {
         assert_eq!(uint("OFFSET_SENTINEL"), OFFSET_SENTINEL as u64);
 
         assert_eq!(uint("MODE_VOXEL"), RenderMode::Voxel as u32 as u64);
+        assert_eq!(uint("MODE_PLAIN"), RenderMode::Plain as u32 as u64);
 
         #[cfg(debug_assertions)]
         {

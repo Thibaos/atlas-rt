@@ -19,7 +19,12 @@ use atlas_rt::render::{
 use crate::view::api::{AtlasRtView, Session};
 use crate::view::{ATLAS_FRAME_UNIFORM, REJECT, camera_view};
 
-const RENDER_MODES: [RenderMode; 3] = [RenderMode::Voxel, RenderMode::Hull, RenderMode::Normal];
+const RENDER_MODES: [RenderMode; 4] = [
+    RenderMode::Voxel,
+    RenderMode::Hull,
+    RenderMode::Normal,
+    RenderMode::Plain,
+];
 
 impl AtlasRtView {
     pub(super) fn create_session(&self) -> Result<Session, String> {
@@ -683,12 +688,13 @@ mod tests {
             (0, RenderMode::Voxel),
             (1, RenderMode::Hull),
             (2, RenderMode::Normal),
+            (3, RenderMode::Plain),
         ] {
             assert_eq!(View::render_mode_from_code(code), Some(mode));
             assert_eq!(View::render_mode_code(mode), code);
         }
 
         assert_eq!(View::render_mode_from_code(-1), None);
-        assert_eq!(View::render_mode_from_code(3), None);
+        assert_eq!(View::render_mode_from_code(4), None);
     }
 }

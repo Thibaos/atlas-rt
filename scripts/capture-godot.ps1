@@ -26,6 +26,9 @@ empty for the one a run opens on.
 Frames waited after the World settles before the image is taken, so a load's
 last uploads are not in the picture.
 
+.PARAMETER Mode
+The Render mode: voxel, plain, hull or normal. Defaults to voxel.
+
 .PARAMETER Size
 The capture's extent, as WIDTHxHEIGHT.
 
@@ -61,6 +64,9 @@ param(
 
     [int]$Frames = 30,
 
+    [ValidateSet('', 'voxel', 'plain', 'hull', 'normal')]
+    [string]$Mode = '',
+
     [string]$Size = '1280x720',
 
     [string]$Eye = '',
@@ -80,8 +86,9 @@ $project = Join-Path $root 'crates/atlas-rt-godot/examples/project'
 if ([string]::IsNullOrEmpty($Out)) {
     $scene = if ($World -ne '') { $World } else { 'startup' }
     $cameraSuffix = if ($Eye -ne '') { '-look' } else { '' }
+    $modeSuffix = if ($Mode -ne '') { "-$Mode" } else { '' }
 
-    $Out = Join-Path $root ".scratch/captures/godot-$scene$cameraSuffix.png"
+    $Out = Join-Path $root ".scratch/captures/godot-$scene$cameraSuffix$modeSuffix.png"
 }
 
 $Out = [System.IO.Path]::GetFullPath($Out)
@@ -138,6 +145,10 @@ $arguments = @(
 
 if ($World -ne '') {
     $arguments += @('--world', $World)
+}
+
+if ($Mode -ne '') {
+    $arguments += @('--mode', $Mode)
 }
 
 if ($Eye -ne '') {

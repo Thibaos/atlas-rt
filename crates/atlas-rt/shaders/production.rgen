@@ -123,6 +123,13 @@ void main() {
         return;
     }
 
+    // Plain is primary visibility only: it returns before shade_hit and the
+    // transparency re-trace, so every later shading feature stays in Voxel.
+    if (mode == MODE_PLAIN) {
+        imageStore(vko_image2D_rgba8(image_id), ivec2(gl_LaunchIDEXT.xy), payload.color);
+        return;
+    }
+
     shade_hit(origin, direction);
 
     if (mode == MODE_VOXEL && payload.alpha > 0.0 && payload.alpha < 1.0) {

@@ -98,10 +98,12 @@ project to a PNG and quits, with no window. It builds the extension, copies it
 into `lib/`, and runs:
 
     <godot> --headless --path <project> -- --capture <png> [--world <name>]
-        [--frames <n>] [--size <width>x<height>] [--eye x,y,z --target x,y,z]
+        [--mode <mode>] [--frames <n>] [--size <width>x<height>]
+        [--eye x,y,z --target x,y,z]
 
 `--world` takes `castle`, `bistro`, `sponza` or `nuke` for the files under
 `worlds/`, `sand-ball`, or `generated`; naming none leaves the startup World.
+`--mode` takes `voxel`, `plain`, `hull` or `normal`.
 `--frames` is how long the settled World is left alone before the image is
 taken, `--size` defaults to 1280x720, and `--eye` with `--target` aims the
 scene camera, which the fixed World types need.

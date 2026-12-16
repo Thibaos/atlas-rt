@@ -12,7 +12,7 @@ use atlas_rt::{
         capture::{self, FrameCapture},
         context::RenderContext,
         embedded::{EmbeddedPipeline, WrapTimes},
-        pipeline::{DEFAULT_FOV, FrameInput, task::RenderMode},
+        pipeline::{DEFAULT_FOV, FrameInput},
     },
     sim::InputSample,
 };
@@ -26,13 +26,23 @@ use crate::app::{
 
 const FRAMES_AFTER_SETTLE: u32 = 2;
 
+pub(super) struct Prepared {
+    pub(super) gpu: RenderContext,
+    pub(super) pipeline: EmbeddedPipeline,
+    pub(super) view: Mat4,
+    pub(super) delta_time: f32,
+}
+
 fn look_at(eye: Vec3, target: Vec3) -> Mat4 {
     glam::camera::lh::view::look_at_mat4(eye, target, Vec3::Y)
 }
 
-pub fn run(launch: &Launch, request: &CaptureRequest) -> anyhow::Result<()> {
-    let path = Path::new(&request.path);
-
+pub(super) fn prepare(
+    launch: &Launch,
+    extent: [u32; 2],
+    ticks: u64,
+    requested_camera: Option<[Vec3; 2]>,
+) -> anyhow::Result<Prepared> {
     let gpu = RenderContext::new_headless()?;
     let Startup {
         world,
@@ -41,7 +51,7 @@ pub fn run(launch: &Launch, request: &CaptureRequest) -> anyhow::Result<()> {
         handover,
     } = supply_world(&launch.request)?;
 
-    let mut pipeline = EmbeddedPipeline::new(&gpu, request.extent, launch.ao_samples)?;
+    let pipeline = EmbeddedPipeline::new(&gpu, extent, launch.ao_samples)?;
 
     pipeline
         .upload_palette(&gpu, palette.map(|color| color.to_array()))
@@ -59,7 +69,7 @@ pub fn run(launch: &Launch, request: &CaptureRequest) -> anyhow::Result<()> {
         let mut forward = |batch| pipeline.input().submit_batch(batch);
 
         sim.drive(Duration::ZERO, InputSample::default(), &mut forward)?;
-        sim.advance(request.ticks, &mut forward)?;
+        sim.advance(ticks, &mut forward)?;
 
         if !launch.free_camera {
             camera.place_eye(sim.frame_state(Instant::now()).feet, profile.eye_offset);
@@ -68,11 +78,28 @@ pub fn run(launch: &Launch, request: &CaptureRequest) -> anyhow::Result<()> {
 
     pipeline.input().wait_until_idle()?;
 
-    let view: Mat4 = request
-        .camera
-        .map_or_else(|| camera.view(), |[eye, target]| look_at(eye, target));
+    let view: Mat4 =
+        requested_camera.map_or_else(|| camera.view(), |[eye, target]| look_at(eye, target));
 
     let delta_time = profile.tick_period().as_secs_f32();
+
+    Ok(Prepared {
+        gpu,
+        pipeline,
+        view,
+        delta_time,
+    })
+}
+
+pub fn run(launch: &Launch, request: &CaptureRequest) -> anyhow::Result<()> {
+    let path = Path::new(&request.path);
+    let Prepared {
+        gpu,
+        mut pipeline,
+        view,
+        delta_time,
+    } = prepare(launch, request.extent, request.ticks, request.camera)?;
+
     let mut slot = 0usize;
 
     for _ in 0..FRAMES_AFTER_SETTLE {
@@ -83,9 +110,9 @@ pub fn run(launch: &Launch, request: &CaptureRequest) -> anyhow::Result<()> {
                 extent: request.extent,
                 fov: DEFAULT_FOV,
                 resized: false,
-                render_mode: RenderMode::Voxel,
+                render_mode: launch.render_mode,
                 delta_time,
-                fps_overlay: None,
+                overlay: None,
             },
             &WrapTimes::default(),
         )?;
@@ -95,7 +122,7 @@ pub fn run(launch: &Launch, request: &CaptureRequest) -> anyhow::Result<()> {
         }
     }
 
-    let capture: FrameCapture = pipeline.capture(&gpu, slot, RenderMode::Voxel)?;
+    let capture: FrameCapture = pipeline.capture(&gpu, slot, launch.render_mode)?;
 
     capture::save_png(path, &capture)?;
 

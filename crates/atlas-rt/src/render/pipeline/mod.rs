@@ -38,8 +38,8 @@ use crate::{
 
 mod overlay;
 
-pub use overlay::FpsOverlay;
-use overlay::FpsOverlayTask;
+pub use overlay::Overlay;
+use overlay::OverlayTask;
 
 pub const DEFAULT_FOV: f32 = std::f32::consts::FRAC_PI_2;
 pub const PROJ_NEAR: f32 = 0.01;
@@ -145,9 +145,9 @@ impl RenderCore {
         let rt_node = rt_node.build();
 
         if let PassTarget::Swapchain(swapchain_id) = &target {
-            let task = FpsOverlayTask::new(gpu)?;
+            let task = OverlayTask::new(gpu)?;
             let mut overlay_node =
-                graph.create_task_node("FpsOverlay", QueueFamilyType::Graphics, task);
+                graph.create_task_node("Overlay", QueueFamilyType::Graphics, task);
             overlay_node.image_access(
                 swapchain_id.current_image_id(),
                 AccessTypes::COMPUTE_SHADER_STORAGE_WRITE,
@@ -174,7 +174,7 @@ impl RenderCore {
                 target: initial_target,
                 delta_time: 0.0,
                 mode: RenderMode::default(),
-                fps_overlay: None,
+                overlay: None,
             },
             store,
             input,
@@ -195,7 +195,7 @@ impl RenderCore {
         self.region.mode = frame.render_mode;
         self.region.delta_time = frame.delta_time;
         self.region.camera = render_camera(frame.view, frame.fov, extent);
-        self.region.fps_overlay = frame.fps_overlay;
+        self.region.overlay = frame.overlay;
 
         Ok((report, generation))
     }
@@ -208,7 +208,7 @@ pub struct FrameInput {
     pub resized: bool,
     pub render_mode: RenderMode,
     pub delta_time: f32,
-    pub fps_overlay: Option<FpsOverlay>,
+    pub overlay: Option<Overlay>,
 }
 
 pub struct FramePipeline {
@@ -424,6 +424,24 @@ pub enum RenderMode {
     Voxel = 0,
     Hull = 1,
     Normal = 2,
+    Plain = 3,
+}
+
+impl RenderMode {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Voxel => "voxel",
+            Self::Hull => "hull",
+            Self::Normal => "normal",
+            Self::Plain => "plain",
+        }
+    }
+
+    /// True when the host applies Composite (ACES, gamma and dither) to this
+    /// mode's linear radiance. The diagnostic modes paint directly.
+    pub const fn uses_composite(self) -> bool {
+        matches!(self, Self::Voxel | Self::Plain)
+    }
 }
 
 pub enum RenderTarget {
@@ -443,7 +461,7 @@ pub struct RegionRenderContext {
     pub target: RenderTarget,
     pub delta_time: f32,
     pub mode: RenderMode,
-    pub fps_overlay: Option<FpsOverlay>,
+    pub overlay: Option<Overlay>,
 }
 
 pub struct RegionRenderTask {

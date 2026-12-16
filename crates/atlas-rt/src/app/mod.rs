@@ -1,3 +1,4 @@
+pub mod benchmark;
 pub mod capture;
 mod input;
 pub mod launch;
@@ -26,7 +27,7 @@ use atlas_rt::{
     render::{
         context::RenderContext,
         pipeline::{
-            DEFAULT_FOV, FpsOverlay, FrameInput, FramePipeline, PROJ_FAR, PROJ_NEAR,
+            DEFAULT_FOV, FrameInput, FramePipeline, Overlay, PROJ_FAR, PROJ_NEAR,
             task::RenderMode,
         },
     },
@@ -57,7 +58,7 @@ const FPS_WINDOW: Duration = Duration::from_millis(500);
 struct FpsMeter {
     frames: u32,
     since: Instant,
-    overlay: FpsOverlay,
+    overlay: Overlay,
 }
 
 impl FpsMeter {
@@ -65,11 +66,11 @@ impl FpsMeter {
         Self {
             frames: 0,
             since: now,
-            overlay: FpsOverlay::from_fps(0),
+            overlay: Overlay::from_fps(0),
         }
     }
 
-    fn frame(&mut self, now: Instant) -> FpsOverlay {
+    fn frame(&mut self, now: Instant) -> Overlay {
         self.frames = self.frames.saturating_add(1);
         let elapsed = now.saturating_duration_since(self.since);
 
@@ -80,7 +81,7 @@ impl FpsMeter {
         let fps = f64::from(self.frames) / elapsed.as_secs_f64();
         let fps = fps.round().clamp(0.0, 9999.0) as u32;
 
-        self.overlay = FpsOverlay::from_fps(fps);
+        self.overlay = Overlay::from_fps(fps);
         self.frames = 0;
         self.since = now;
 
@@ -98,6 +99,7 @@ pub struct App {
 
     palette: [Vec4; 256],
     ao_samples: u32,
+    render_mode: RenderMode,
     world: Arc<RwLock<World>>,
     tracked: TrackedCoords,
     profile: PlayerProfile,
@@ -117,6 +119,7 @@ impl App {
         let Launch {
             request,
             ao_samples,
+            render_mode,
             free_camera,
             no_sim,
             ..
@@ -149,6 +152,7 @@ impl App {
 
             palette,
             ao_samples,
+            render_mode,
             world,
             tracked,
             profile,
@@ -308,6 +312,7 @@ impl App {
         self.drive_simulation();
 
         let view = self.next_player_view();
+        let overlay = fps_overlay.with_camera(view);
         let Some(renderer) = self.window_renderer.as_mut() else {
             return;
         };
@@ -319,9 +324,9 @@ impl App {
                 extent,
                 fov: DEFAULT_FOV,
                 resized,
-                render_mode: RenderMode::Voxel,
+                render_mode: self.render_mode,
                 delta_time: self.delta_time.as_secs_f32(),
-                fps_overlay: Some(fps_overlay),
+                overlay: Some(overlay),
             },
         ) {
             error!("{e:?}");
@@ -455,23 +460,23 @@ impl ApplicationHandler for App {
 
 #[cfg(test)]
 mod tests {
-    use super::{FPS_WINDOW, FpsMeter, FpsOverlay};
+    use super::{FPS_WINDOW, FpsMeter, Overlay};
     use std::time::{Duration, Instant};
 
     #[test]
     fn the_meter_reports_frames_per_second_at_the_end_of_the_window() {
         let start = Instant::now();
         let mut meter = FpsMeter::new(start);
-        let mut overlay = FpsOverlay::from_fps(0);
+        let mut overlay = Overlay::from_fps(0);
 
         for index in 1..=30 {
             overlay = meter.frame(start + Duration::from_millis(index * 16));
         }
 
-        assert_eq!(overlay, FpsOverlay::from_fps(0));
+        assert_eq!(overlay, Overlay::from_fps(0));
 
         overlay = meter.frame(start + FPS_WINDOW);
 
-        assert_eq!(overlay, FpsOverlay::from_fps(62));
+        assert_eq!(overlay, Overlay::from_fps(62));
     }
 }

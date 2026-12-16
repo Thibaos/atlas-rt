@@ -1,6 +1,6 @@
 mod app;
 
-use app::{App, capture, launch};
+use app::{App, benchmark, capture, launch};
 use winit::event_loop::EventLoop;
 
 fn main() -> anyhow::Result<()> {
@@ -18,6 +18,10 @@ fn main() -> anyhow::Result<()> {
 
     if let Some(request) = &launch.capture {
         return capture::run(&launch, request);
+    }
+
+    if let Some(request) = &launch.benchmark {
+        return benchmark::run(&launch, request);
     }
 
     let event_loop = EventLoop::new()?;

@@ -4,6 +4,9 @@ uniform sampler2D atlas_frame;
 uniform int mode = 0;
 uniform bool target_linear = false;
 
+const int MODE_VOXEL = 0;
+const int MODE_PLAIN = 3;
+
 vec3 aces(vec3 color) {
     return clamp((color * (2.51 * color + 0.03)) / (color * (2.43 * color + 0.59) + 0.14), vec3(0.0), vec3(1.0));
 }
@@ -17,7 +20,7 @@ void fragment() {
 
     vec3 final_data = linear;
 
-    if (mode == 0) {
+    if (mode == MODE_VOXEL || mode == MODE_PLAIN) {
         final_data = aces(linear);
 
         if (!target_linear) {

@@ -34,7 +34,7 @@ fn quantize(channel: f32) -> u8 {
 }
 
 fn encode(mode: RenderMode, linear: [f32; 3]) -> [u8; 4] {
-    let color = if mode == RenderMode::Voxel {
+    let color = if mode.uses_composite() {
         linear.map(|channel| aces(channel).powf(1.0 / 2.2))
     } else {
         linear
@@ -157,6 +157,16 @@ mod tests {
     #[test]
     fn a_voxel_mode_pixel_takes_the_fit_and_the_gamma() {
         let encoded = encode(RenderMode::Voxel, [0.5; 3]);
+        let expected = quantize(aces(0.5).powf(1.0 / 2.2));
+
+        for channel in encoded.iter().take(3) {
+            assert_eq!(*channel, expected);
+        }
+    }
+
+    #[test]
+    fn a_plain_mode_pixel_takes_the_fit_and_the_gamma() {
+        let encoded = encode(RenderMode::Plain, [0.5; 3]);
         let expected = quantize(aces(0.5).powf(1.0 / 2.2));
 
         for channel in encoded.iter().take(3) {

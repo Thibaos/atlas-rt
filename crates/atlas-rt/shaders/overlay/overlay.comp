@@ -1,0 +1,101 @@
+#version 460
+
+#extension GL_EXT_GOOGLE_include_directive : enable
+
+#include <vulkano.glsl>
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(push_constant) uniform OverlayPushConstants {
+    StorageImageId image_id;
+    uint origin_x;
+    uint origin_y;
+    uint box_width;
+    uint box_height;
+    uint scale;
+    uint line_count;
+    uint line_lengths[3];
+    uint glyphs[16];
+};
+
+const uint GLYPH_HEIGHT = 5u;
+const uint LINE_GAP = 1u;
+const uint GLYPH_ADVANCE = 4u;
+const uint GLYPHS_PER_WORD = 6u;
+const uint GLYPH_COUNT = 20u;
+
+// One 3 by 5 glyph per entry. Row r occupies bits r*3 through r*3+2, and
+// column 0 is the high bit of its row.
+const uint GLYPHS[20] = uint[20](
+    0x7B6Fu,
+    0x24B2u,
+    0x79CFu,
+    0x73CFu,
+    0x13EDu,
+    0x73E7u,
+    0x7BE7u,
+    0x244Fu,
+    0x7BEFu,
+    0x73EFu,
+    0x49A7u,
+    0x49AEu,
+    0x73E7u,
+    0x0u,
+    0x7B6Fu,
+    0x6B6Eu,
+    0x7497u,
+    0x5BAEu,
+    0x01C0u,
+    0x2000u
+);
+
+uint glyph_at(uint index) {
+    return (glyphs[index / GLYPHS_PER_WORD] >> ((index % GLYPHS_PER_WORD) * 5u)) & 0x1Fu;
+}
+
+void main() {
+    uvec2 local = gl_GlobalInvocationID.xy;
+
+    if (local.x >= box_width || local.y >= box_height) {
+        return;
+    }
+
+    vec4 color = vec4(0.0, 0.0, 0.0, 1.0);
+    uint padding = 2u * scale;
+    uint line_height = (GLYPH_HEIGHT + LINE_GAP) * scale;
+
+    if (local.x >= padding && local.y >= padding) {
+        uint x = local.x - padding;
+        uint y = local.y - padding;
+        uint line = y / line_height;
+        uint row_y = y % line_height;
+
+        if (line < line_count && row_y < GLYPH_HEIGHT * scale) {
+            uint column_index = x / (GLYPH_ADVANCE * scale);
+
+            if (column_index < line_lengths[line]) {
+                uint line_start = 0u;
+
+                for (uint index = 0u; index < line; index++) {
+                    line_start += line_lengths[index];
+                }
+
+                uint column = (x % (GLYPH_ADVANCE * scale)) / scale;
+                uint row = row_y / scale;
+                uint glyph = glyph_at(line_start + column_index);
+
+                if (column < 3u && glyph < GLYPH_COUNT) {
+                    if (((GLYPHS[glyph] >> (row * 3u + (2u - column))) & 1u) == 1u) {
+                        color = vec4(1.0, 1.0, 1.0, 1.0);
+                    }
+                }
+            }
+        }
+    }
+
+    imageStore(
+        vko_image2D_rgba8(image_id),
+        ivec2(origin_x + local.x, origin_y + local.y),
+        color
+    );
+}

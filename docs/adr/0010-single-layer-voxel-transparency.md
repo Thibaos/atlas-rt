@@ -64,3 +64,6 @@ counts: one primary plus one shadow when occluded from the sun.
 ## Status
 
 accepted; current.
+
+Amended by ADR 0027: Plain is a production primary-visibility mode; it, Hull
+and Normal all stay opaque and call no Transparency re-trace.

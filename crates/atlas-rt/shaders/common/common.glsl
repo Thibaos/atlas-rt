@@ -28,3 +28,4 @@ struct OcclusionPayload {
 #define MODE_VOXEL 0u
 #define MODE_HULL 1u
 #define MODE_NORMAL 2u
+#define MODE_PLAIN 3u

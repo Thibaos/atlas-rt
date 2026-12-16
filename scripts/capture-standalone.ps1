@@ -27,6 +27,9 @@ The Seed a Generated World is built from.
 .PARAMETER Extent
 Bounds a Generated World's ground to an Extent by Extent square.
 
+.PARAMETER Mode
+The Render mode: voxel, plain, hull or normal. Defaults to voxel.
+
 .PARAMETER Ticks
 Simulation ticks to advance before the frame is drawn. The sim runs as fast
 as it can, so this costs wall time only where a tick is heavy.
@@ -72,6 +75,9 @@ param(
 
     [string]$Extent = '',
 
+    [ValidateSet('', 'voxel', 'plain', 'hull', 'normal')]
+    [string]$Mode = '',
+
     [int]$Ticks = 0,
 
     [string]$Eye = '',
@@ -101,8 +107,9 @@ if ([string]::IsNullOrEmpty($Out)) {
     # beside the $Ticks parameter would be the same variable.
     $tickSuffix = if ($Ticks -gt 0) { "-$($Ticks)t" } else { '' }
     $cameraSuffix = if ($Eye -ne '') { '-look' } else { '' }
+    $modeSuffix = if ($Mode -ne '') { "-$Mode" } else { '' }
 
-    $Out = Join-Path $root ".scratch/captures/standalone-$scene$tickSuffix$cameraSuffix.png"
+    $Out = Join-Path $root ".scratch/captures/standalone-$scene$tickSuffix$cameraSuffix$modeSuffix.png"
 }
 
 $Out = [System.IO.Path]::GetFullPath($Out)
@@ -126,6 +133,7 @@ if ($World -ne '') { $arguments += @('--world', $World) }
 if ($WorldType -ne '') { $arguments += @('--world-type', $WorldType) }
 if ($Seed -ne '') { $arguments += @('--seed', $Seed) }
 if ($Extent -ne '') { $arguments += @('--extent', $Extent) }
+if ($Mode -ne '') { $arguments += @('--mode', $Mode) }
 if ($Eye -ne '') { $arguments += @('--eye', $Eye) }
 if ($Target -ne '') { $arguments += @('--target', $Target) }
 if ($Fly) { $arguments += '--fly' }
@@ -147,5 +155,4 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 Write-Output $Out
-
 

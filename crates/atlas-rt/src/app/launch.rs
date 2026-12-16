@@ -6,7 +6,10 @@ use std::{
 
 use glam::{IVec3, Vec3};
 
-use atlas_rt::{render::pipeline::task::DEFAULT_AO_SAMPLES, world::generation::GenerationParams};
+use atlas_rt::{
+    render::pipeline::task::{DEFAULT_AO_SAMPLES, RenderMode},
+    world::generation::GenerationParams,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorldRequest {
@@ -27,14 +30,24 @@ enum WorldType {
 pub struct Launch {
     pub request: WorldRequest,
     pub ao_samples: u32,
+    pub render_mode: RenderMode,
     pub free_camera: bool,
     pub no_sim: bool,
     pub capture: Option<CaptureRequest>,
+    pub benchmark: Option<BenchmarkRequest>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct CaptureRequest {
     pub path: String,
+    pub extent: [u32; 2],
+    pub ticks: u64,
+    pub camera: Option<[Vec3; 2]>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BenchmarkRequest {
+    pub frames: u32,
     pub extent: [u32; 2],
     pub ticks: u64,
     pub camera: Option<[Vec3; 2]>,
@@ -55,18 +68,23 @@ World:
   --world-type <type>       terrain (default), sand-ball, or raining
   --seed <integer>          Generate a world from this signed or unsigned seed
   --extent <integer>        Bound generated terrain to a square of this many cells
+
+Render:
+  --mode <mode>             Render mode: voxel (default), plain, hull or normal
   --ao <integer>            Ambient occlusion samples, 0 to 16 (default 4)
 
 Simulation and camera:
   --fly                     Free the camera and keep the simulation running
   --no-sim                  Run no simulation thread
 
-Capture:
+Offscreen:
   --capture <path>          Render one frame to a PNG and exit
-  --size <width>x<height>   Capture extent (default 1280x720)
-  --ticks <n>               Simulation ticks before the capture (default 0)
-  --eye <x,y,z>             Capture camera position (needs --target)
-  --target <x,y,z>          Capture camera target (needs --eye)
+  --benchmark <frames>      Time this many frames headlessly and exit
+  --size <width>x<height>   Offscreen extent (default 1280x720)
+  --ticks <n>               Simulation ticks before the offscreen frames (default 0)
+  --position <x,y,z>        Offscreen camera position, looking down -Z unless --target
+  --eye <x,y,z>             Offscreen camera position (needs --target)
+  --target <x,y,z>          Offscreen camera target (needs --eye or --position)
 
 Other:
   --help                    Show this help and exit
@@ -82,10 +100,13 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
     let mut seed = None;
     let mut extent = None;
     let mut ao_samples = DEFAULT_AO_SAMPLES;
+    let mut render_mode = None;
     let mut capture = None;
+    let mut benchmark = None;
     let mut size = None;
     let mut ticks = None;
     let mut eye = None;
+    let mut position = None;
     let mut target = None;
     let free_camera = args.iter().any(|arg| arg == "--fly");
     let no_sim = args.iter().any(|arg| arg == "--no-sim");
@@ -100,10 +121,13 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             "--world-type" => world_type = Some(parse_world_type(value?)?),
             "--seed" => seed = Some(parse_seed(value?)?),
             "--extent" => extent = Some(parse_int(value?, "extent")?),
+            "--mode" => render_mode = Some(parse_render_mode(value?)?),
             "--ao" => ao_samples = parse_ao(value?)?,
             "--capture" => capture = Some(value?.to_owned()),
+            "--benchmark" => benchmark = Some(parse_frames(value?)?),
             "--size" => size = Some(parse_size(value?)?),
             "--ticks" => ticks = Some(parse_int(value?, "tick count")?),
+            "--position" => position = Some(parse_point(value?, "--position")?),
             "--eye" => eye = Some(parse_point(value?, "--eye")?),
             "--target" => target = Some(parse_point(value?, "--target")?),
             _ => {
@@ -127,41 +151,87 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         (None, _, None) => WorldRequest::Generate(generation_params(random_seed(), extent)),
     };
 
-    let capture = match capture {
-        None => {
-            (!(size.is_some() || ticks.is_some() || eye.is_some() || target.is_some()))
-                .then_some(())
-                .ok_or_else(|| String::from("capture-only flags need --capture"))?;
-            None
-        }
-        Some(path) => {
-            (!(no_sim && ticks.is_some_and(|ticks| ticks > 0)))
-                .then_some(())
-                .ok_or_else(|| {
-                    String::from("--ticks needs the simulation, which --no-sim disables")
-                })?;
-            let camera = match (eye, target) {
-                (Some(eye), Some(target)) if eye != target => Some([eye, target]),
-                (Some(_), Some(_)) => return Err("--eye and --target must differ".into()),
-                (None, None) => None,
-                _ => return Err("--eye and --target must be given together".into()),
-            };
-            Some(CaptureRequest {
-                path,
-                extent: size.unwrap_or(DEFAULT_CAPTURE_EXTENT),
-                ticks: ticks.unwrap_or(0),
-                camera,
-            })
-        }
-    };
+    let (capture, benchmark) = offscreen_requests(
+        capture, benchmark, size, ticks, position, eye, target, no_sim,
+    )?;
 
     Ok(Command::Launch(Launch {
         request,
         ao_samples,
+        render_mode: render_mode.unwrap_or_default(),
         free_camera,
         no_sim,
         capture,
+        benchmark,
     }))
+}
+
+fn offscreen_requests(
+    capture_path: Option<String>,
+    benchmark_frames: Option<u32>,
+    size: Option<[u32; 2]>,
+    ticks: Option<u64>,
+    position: Option<Vec3>,
+    eye: Option<Vec3>,
+    target: Option<Vec3>,
+    no_sim: bool,
+) -> Result<(Option<CaptureRequest>, Option<BenchmarkRequest>), String> {
+    if capture_path.is_some() && benchmark_frames.is_some() {
+        return Err("--capture and --benchmark conflict".into());
+    }
+
+    let offscreen = capture_path.is_some() || benchmark_frames.is_some();
+
+    if position.is_some() && eye.is_some() {
+        return Err("--position and --eye conflict".into());
+    }
+
+    if !offscreen
+        && (size.is_some()
+            || ticks.is_some()
+            || position.is_some()
+            || eye.is_some()
+            || target.is_some())
+    {
+        return Err(
+            "--size, --ticks, --position, --eye and --target need --capture or --benchmark".into(),
+        );
+    }
+
+    if no_sim && ticks.is_some_and(|ticks| ticks > 0) {
+        return Err("--ticks needs the simulation, which --no-sim disables".into());
+    }
+
+    let camera = if let Some(position) = position {
+        let target = target.unwrap_or(position + Vec3::NEG_Z);
+        if position == target {
+            return Err("--position and --target must differ".into());
+        }
+        Some([position, target])
+    } else {
+        match (eye, target) {
+            (Some(eye), Some(target)) if eye != target => Some([eye, target]),
+            (Some(_), Some(_)) => return Err("--eye and --target must differ".into()),
+            (None, None) => None,
+            _ => return Err("--eye and --target must be given together".into()),
+        }
+    };
+    let extent = size.unwrap_or(DEFAULT_CAPTURE_EXTENT);
+    let ticks = ticks.unwrap_or(0);
+    let capture = capture_path.map(|path| CaptureRequest {
+        path,
+        extent,
+        ticks,
+        camera,
+    });
+    let benchmark = benchmark_frames.map(|frames| BenchmarkRequest {
+        frames,
+        extent,
+        ticks,
+        camera,
+    });
+
+    Ok((capture, benchmark))
 }
 
 fn random_seed() -> u64 {
@@ -204,6 +274,28 @@ fn parse_ao(value: &str) -> Result<u32, String> {
         .ok()
         .filter(|samples| *samples <= MAX_AO_SAMPLES)
         .ok_or_else(|| format!("--ao takes 0 to {MAX_AO_SAMPLES}, not {value}"))
+}
+
+fn parse_render_mode(value: &str) -> Result<RenderMode, String> {
+    match value {
+        "voxel" => Ok(RenderMode::Voxel),
+        "plain" => Ok(RenderMode::Plain),
+        "hull" => Ok(RenderMode::Hull),
+        "normal" => Ok(RenderMode::Normal),
+        _ => Err(format!(
+            "the render mode {value} is not voxel, plain, hull or normal"
+        )),
+    }
+}
+
+fn parse_frames(value: &str) -> Result<u32, String> {
+    let frames = value
+        .parse::<u32>()
+        .map_err(|_| format!("the frame count {value} is not an integer"))?;
+
+    (frames > 0)
+        .then_some(frames)
+        .ok_or_else(|| String::from("--benchmark needs at least one frame"))
 }
 
 fn parse_size(value: &str) -> Result<[u32; 2], String> {
@@ -277,6 +369,8 @@ mod tests {
         assert_eq!(params.extent, GenerationParams::full_lattice(0).extent);
         assert!(!launch.free_camera);
         assert!(!launch.no_sim);
+        assert_eq!(launch.render_mode, RenderMode::Voxel);
+        assert!(launch.benchmark.is_none());
     }
 
     #[test]
@@ -323,6 +417,29 @@ mod tests {
         assert_eq!(
             launch(&["--seed", "42"]).request,
             WorldRequest::Generate(GenerationParams::full_lattice(42))
+        );
+    }
+
+    #[test]
+    fn a_mode_flag_selects_the_render_mode() {
+        assert_eq!(launch(&["--mode", "voxel"]).render_mode, RenderMode::Voxel);
+        assert_eq!(launch(&["--mode", "plain"]).render_mode, RenderMode::Plain);
+        assert_eq!(launch(&["--mode", "hull"]).render_mode, RenderMode::Hull);
+        assert_eq!(
+            launch(&["--mode", "normal"]).render_mode,
+            RenderMode::Normal
+        );
+    }
+
+    #[test]
+    fn an_unrecognized_mode_names_the_accepted_values() {
+        let refused = parse(&args(&["--mode", "bright"]))
+            .err()
+            .unwrap_or_else(|| panic!("an unrecognized mode must be refused"));
+
+        assert_eq!(
+            refused,
+            "the render mode bright is not voxel, plain, hull or normal"
         );
     }
 
@@ -411,8 +528,11 @@ mod tests {
     fn a_flag_without_a_value_is_refused() {
         assert!(parse(&args(&["--seed"])).is_err());
         assert!(parse(&args(&["--extent"])).is_err());
+        assert!(parse(&args(&["--mode"])).is_err());
         assert!(parse(&args(&["--ao"])).is_err());
         assert!(parse(&args(&["--world"])).is_err());
+        assert!(parse(&args(&["--benchmark"])).is_err());
+        assert!(parse(&args(&["--position"])).is_err());
     }
 
     #[test]
@@ -447,6 +567,124 @@ mod tests {
         assert_eq!(capture.extent, DEFAULT_CAPTURE_EXTENT);
         assert_eq!(capture.ticks, 0);
         assert!(capture.camera.is_none());
+    }
+
+    #[test]
+    fn a_benchmark_flag_takes_the_frame_count_with_the_defaults() {
+        let benchmark = launch(&["--benchmark", "120"]).benchmark;
+        let Some(benchmark) = benchmark else {
+            panic!("--benchmark times frames");
+        };
+
+        assert_eq!(benchmark.frames, 120);
+        assert_eq!(benchmark.extent, DEFAULT_CAPTURE_EXTENT);
+        assert_eq!(benchmark.ticks, 0);
+        assert!(benchmark.camera.is_none());
+    }
+
+    #[test]
+    fn the_benchmark_takes_the_same_offscreen_flags_as_a_capture() {
+        let benchmark = launch(&[
+            "--benchmark",
+            "60",
+            "--mode",
+            "plain",
+            "--size",
+            "640x360",
+            "--ticks",
+            "2",
+            "--eye",
+            "1,2,3",
+            "--target",
+            "4,5,6",
+        ])
+        .benchmark;
+        let Some(benchmark) = benchmark else {
+            panic!("--benchmark times frames");
+        };
+
+        assert_eq!(benchmark.frames, 60);
+        assert_eq!(benchmark.extent, [640, 360]);
+        assert_eq!(benchmark.ticks, 2);
+        assert_eq!(
+            benchmark.camera,
+            Some([Vec3::new(1.0, 2.0, 3.0), Vec3::new(4.0, 5.0, 6.0)])
+        );
+    }
+
+    #[test]
+    fn a_position_places_the_offscreen_camera() {
+        let benchmark = launch(&["--benchmark", "1", "--position", "1,2,3"]).benchmark;
+        let Some(benchmark) = benchmark else {
+            panic!("--benchmark times frames");
+        };
+
+        assert_eq!(
+            benchmark.camera,
+            Some([Vec3::new(1.0, 2.0, 3.0), Vec3::new(1.0, 2.0, 2.0)]),
+            "a position with no target looks down negative Z"
+        );
+
+        let aimed = launch(&[
+            "--benchmark",
+            "1",
+            "--position",
+            "1,2,3",
+            "--target",
+            "4,5,6",
+        ])
+        .benchmark;
+        let Some(aimed) = aimed else {
+            panic!("--benchmark times frames");
+        };
+
+        assert_eq!(
+            aimed.camera,
+            Some([Vec3::new(1.0, 2.0, 3.0), Vec3::new(4.0, 5.0, 6.0)])
+        );
+    }
+
+    #[test]
+    fn a_position_and_an_eye_conflict() {
+        assert!(
+            parse(&args(&[
+                "--benchmark",
+                "1",
+                "--position",
+                "1,2,3",
+                "--eye",
+                "4,5,6",
+                "--target",
+                "7,8,9"
+            ]))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_position_looking_at_itself_is_refused() {
+        assert!(
+            parse(&args(&[
+                "--benchmark",
+                "1",
+                "--position",
+                "1,2,3",
+                "--target",
+                "1,2,3"
+            ]))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_benchmark_needs_at_least_one_frame() {
+        assert!(parse(&args(&["--benchmark", "0"])).is_err());
+        assert!(parse(&args(&["--benchmark", "soon"])).is_err());
+    }
+
+    #[test]
+    fn a_capture_and_a_benchmark_conflict() {
+        assert!(parse(&args(&["--capture", "shot.png", "--benchmark", "1"])).is_err());
     }
 
     #[test]
@@ -491,13 +729,15 @@ mod tests {
     }
 
     #[test]
-    fn a_capture_only_flag_without_a_capture_is_refused() {
+    fn an_offscreen_flag_without_an_offscreen_run_is_refused() {
         for flag in ["--size", "--ticks", "--eye", "--target"] {
             assert!(
                 parse(&args(&[flag, "1"])).is_err(),
                 "{flag} names nothing on a run that opens a window"
             );
         }
+
+        assert!(parse(&args(&["--position", "1,2,3"])).is_err());
     }
 
     #[test]
@@ -544,6 +784,7 @@ mod tests {
             .is_ok(),
             "a tick count of zero asks for nothing to advance"
         );
+        assert!(parse(&args(&["--benchmark", "1", "--no-sim", "--ticks", "5"])).is_err());
     }
 
     #[test]

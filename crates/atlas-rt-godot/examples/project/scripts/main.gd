@@ -10,6 +10,13 @@ const STARTUP_WORLD := "castle"
 const COMPOSITE_SHADER := preload("res://atlas_composite.gdshader")
 const OVERLAY := preload("res://scripts/loading_overlay.gd")
 
+const RENDER_MODES := {
+	"voxel": 0,
+	"hull": 1,
+	"normal": 2,
+	"plain": 3,
+}
+
 var view: AtlasRtView
 var overlay: OVERLAY
 var ui: Control
@@ -91,6 +98,16 @@ func clear_world() -> bool:
 
 func is_idle() -> bool:
 	return view.job_is_idle()
+
+func set_render_mode(mode_name: String) -> bool:
+	if !view: return false
+	if !RENDER_MODES.has(mode_name):
+		push_error("atlas: render mode %s unsupported" % mode_name)
+		return false
+
+	view.set_render_mode(RENDER_MODES[mode_name])
+
+	return true
 
 func set_pause(active: bool) -> void:
 	var t := get_tree()

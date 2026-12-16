@@ -112,7 +112,7 @@ impl IControl for AtlasRtView {
             resized: false,
             render_mode: self.render_mode,
             delta_time: delta as f32,
-            fps_overlay: None,
+            overlay: None,
         };
         let wrap_times = WrapTimes {
             wrapped_at: self.wrapped_at,

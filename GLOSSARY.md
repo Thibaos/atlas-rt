@@ -56,7 +56,8 @@ Material alpha. The nearest surface with `0 < coverage < 1` blends over the
 first opaque surface or the Background behind it, one layer deep, so a
 transparent surface further back never appears. Coverage 0 is fully
 see-through and never intersects. No transparent surface casts a shadow,
-whatever its coverage. Voxel mode only.
+whatever its coverage. Voxel mode only; Plain paints the first hit without
+blending.
 _Avoid_: opacity (inverted), glass (a material), alpha blending (the blend
 equation, not the property)
 
@@ -267,7 +268,7 @@ The light a surface takes from the Procedural sky: the cosine-weighted mean of
 the Procedural sky's radiance over the hemisphere around the Normal, measured by
 Occlusion samples and added to the binary Sun term, so a hit's radiance is
 `albedo * (sun_visible + ambient)`. The fraction of samples that reach the sky
-is the occlusion. Voxel mode only.
+is the occlusion. Voxel mode only; Plain never calls `shade_hit`.
 _Avoid_: ambient occlusion (the measurement, not the light), ambient light,
 sky visibility (the fraction, not the radiance)
 
@@ -300,7 +301,7 @@ The color pipeline that exposes the ray pass's radiance for display: the ACES
 curve at a fixed identity exposure, gamma, and a one-LSB display dither. It is
 the host's, not the engine's: the ray pass stores raw linear radiance and a
 host canvas shader over the Delivery image applies the curve. The shader gates
-it to Voxel; debug Render modes paint directly and bypass it.
+it to Voxel and Plain; debug Render modes paint directly and bypass it.
 _Avoid_: post-processing (beyond exposure/tonemap, out of scope), final pass,
 eye adaptation (the exposure is a constant, not a meter), color grade
 
@@ -369,15 +370,25 @@ _Avoid_: camera update, render parameters
 ## Render mode
 
 **Render mode**:
-What the ray pass paints each pixel with: surface identity (`Voxel`, `Hull`) or
-a diagnostic quantity (the `Normal` heatmap).
+What the ray pass paints each pixel with: the lit surface (`Voxel`, `Plain`),
+a coordinate hash over trimmed hulls (`Hull`), or a diagnostic quantity (the
+`Normal` heatmap).
 `Voxel` (default): the
 DDA commits the surface voxel, painted with its Palette entry, lit by the Sun
-trace and the Sky ambient.
+trace and the Sky ambient, and is the mode every later renderer feature joins.
+`Plain`: primary visibility only, the first hit and its Palette entry, with no
+secondary trace.
 `Hull`: each
 Micro-chunk's trimmed AABB is the surface, colored by a coordinate hash, with
 no DDA and no Sky ambient. The diagnostic modes are debug-build-only.
 _Avoid_: shading mode, visualization mode
+
+**Plain (Render mode)**:
+The primary-visibility Render mode: one primary trace paints the first
+committed voxel with its linearized Palette entry, or the Background on a
+miss, with no Sun trace, Sky ambient or Transparency re-trace. It uses the
+Voxel hit group and Composite, so its cost is the primary trace alone.
+_Avoid_: unlit mode, albedo mode, preview mode
 
 **Normal (Render mode)**:
 A diagnostic Render mode (debug builds): each pixel is colored by its hit's

@@ -103,3 +103,6 @@ above; the payload at location 2 exists and carries the visibility.
 
 Restates **Procedural sky** and **Background** in `GLOSSARY.md`, adds **Sky
 ambient** and **Occlusion sample**, and documents `--ao` in `README.md`.
+
+Amended by ADR 0027: Plain never calls `shade_hit`, so it carries no Sky
+ambient.

@@ -5,7 +5,8 @@ extends Node
 ## `--`:
 ##
 ##     godot --headless --path <project> -- --capture <png> [--world <name>]
-##         [--frames <n>] [--size <width>x<height>] [--eye x,y,z --target x,y,z]
+##         [--mode <mode>] [--frames <n>] [--size <width>x<height>]
+##         [--eye x,y,z --target x,y,z]
 ##
 ## `--world` names `castle`, `bistro`, `sponza` or `nuke` for the `.vox` files
 ## under `worlds/`, `sand-ball` for the fixed ball, or `generated` for a
@@ -14,6 +15,8 @@ extends Node
 ## `--eye` and `--target` aim the scene camera in the scene's own coordinates,
 ## which the fixed World types need: they build at the lattice's bottom, far
 ## below where a run's camera starts.
+##
+## `--mode` names `voxel`, `plain`, `hull` or `normal`.
 ##
 ## A node in the scene rather than a second scene run by `--script`, because the
 ## autoload `Main` starts the example either way: this node waits on that view
@@ -35,6 +38,7 @@ const DEADLINE_MS := 600_000
 
 var out_path := ""
 var world := ""
+var mode_name := ""
 var frames := DEFAULT_FRAMES
 var size := DEFAULT_SIZE
 var eye := Vector3.ZERO
@@ -42,6 +46,7 @@ var look_at := Vector3.ZERO
 var aimed := false
 
 var enabled := false
+var mode_applied := false
 var requested := false
 var settled := 0
 var warned := false
@@ -62,6 +67,9 @@ func _ready() -> void:
 				index += 2
 			"--world":
 				world = _value_after(args, index)
+				index += 2
+			"--mode":
+				mode_name = _value_after(args, index)
 				index += 2
 			"--frames":
 				frames = int(_value_after(args, index))
@@ -130,6 +138,16 @@ func _process(_delta: float) -> void:
 
 	if view == null:
 		return
+
+	if !mode_name.is_empty() and !mode_applied:
+		var main = get_node_or_null("/root/Main")
+
+		if main == null or !main.set_render_mode(mode_name):
+			push_error("atlas capture: the view refused the render mode %s" % mode_name)
+			_quit(1)
+			return
+
+		mode_applied = true
 
 	if aimed:
 		_aim()
